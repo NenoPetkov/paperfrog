@@ -824,6 +824,19 @@ the same account/Telegram token. Initial migration retains a full runtime archiv
 routine deploy backups contain state, `.env`, dependency lockfiles and row-count
 verification, while historical data remains in the live runtime directory.
 
+The `paperfrog-market-archive.timer` job keeps today's and the last seven complete UTC
+days of simple-profile 1m, 5m, 8m and 15m candles in `data/simple/raw`. It uses GNU
+tar and zstd to archive older candle files by interval and UTC day under
+`data/simple/archives`. The job compares each archive with the original files
+and syncs it to disk before reclaiming space. Funding history, the SQLite
+trading ledger and the separate learning data remain in their existing paths.
+
+The deployed momentum rules fetch 288 15-minute bars from Binance for each
+context scan, covering 72 hours. The 5-minute momentum path fetches 144 bars
+when enabled. Carry evaluates 30 days of funding rates from Binance. Research
+that needs archived candles can extract the relevant archive into the `raw`
+directory of a separate data lake with `tar --zstd -xf`.
+
 The simple profile can run the same current rules on Binance production or testnet.
 For a Futures Credits account, set `FUTURES_ACCOUNT_MODE=credits` and
 `MARGIN_TYPE=CROSSED`. Binance requires Cross Margin and Multi-Assets Mode for credits.

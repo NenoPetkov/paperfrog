@@ -60,7 +60,9 @@ git worktree add --detach "$candidate" "$expected"
   bash -n depoy.sh scripts/deploy_remote.sh
 )
 "$candidate/.venv/bin/python" "$candidate/scripts/server_ops.py" --root "$root" compare "$context"
-systemd-analyze verify "$candidate/deploy/paperfrog.service" "$candidate/deploy/paperfrog-daily-review.service" "$candidate/deploy/paperfrog-daily-review.timer"
+systemd-analyze verify "$candidate/deploy/paperfrog.service" \
+  "$candidate/deploy/paperfrog-daily-review.service" "$candidate/deploy/paperfrog-daily-review.timer" \
+  "$candidate/deploy/paperfrog-market-archive.service" "$candidate/deploy/paperfrog-market-archive.timer"
 .venv/bin/python scripts/server_ops.py space
 
 echo 'Release verified. Stopping writers and taking a consistent state backup.'
@@ -90,7 +92,9 @@ elif [[ $policy == momentum || $policy == combined ]]; then
   if [[ $policy == combined ]]; then carry_args=(--with-carry); fi
   .venv/bin/python scripts/server_ops.py activate-momentum "$context" --profile "$profile" --hold-hours "$hold" --confirm 'ACTIVATE LIVE MOMENTUM' "${carry_args[@]}"
 fi
-install -m 644 deploy/paperfrog.service deploy/paperfrog-daily-review.service deploy/paperfrog-daily-review.timer /etc/systemd/system/
+install -m 644 deploy/paperfrog.service deploy/paperfrog-daily-review.service \
+  deploy/paperfrog-daily-review.timer deploy/paperfrog-market-archive.service \
+  deploy/paperfrog-market-archive.timer /etc/systemd/system/
 systemctl daemon-reload
 .venv/bin/python scripts/server_ops.py rearm "$context"
 systemctl enable paperfrog.service paperfrog-daily-review.timer
@@ -99,6 +103,7 @@ systemctl start paperfrog.service
 started=1
 .venv/bin/python scripts/server_ops.py wait --timeout 240
 systemctl start paperfrog-daily-review.timer
+systemctl enable --now paperfrog-market-archive.timer
 if [[ $policy == momentum || $policy == combined || $policy == fixed-roe || $policy == momentum-filter ]]; then
   if systemctl cat paperfrog-momentum-paper.service >/dev/null 2>&1; then
     systemctl disable paperfrog-momentum-paper.service
