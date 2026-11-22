@@ -80,7 +80,7 @@ def settings() -> PublicReplaySettings:
         weekly_loss_limit=0.35, high_water_drawdown=0.6, profit_guard_scale=10,
         soft_loss_cooldown_minutes=30, max_spread=SPREAD, max_participation=0.01,
         fee_rate=0.0005, slippage_bps=2, simple_ai_enabled=False,
-        simple_confidence_enabled=False, simple_carry_enabled=False,
+        simple_confidence_enabled=False,
     )
 
 

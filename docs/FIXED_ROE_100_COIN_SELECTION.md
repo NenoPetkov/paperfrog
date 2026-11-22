@@ -9,11 +9,13 @@ net return; the program cannot guarantee an exact realized 5% result.
 
 ## Position lifecycle
 
-`SIMPLE_EXIT_POLICY=fixed_roe` replaces normal trend, trailing, confidence and
-holding-time exits. A position between its targets stays open even if its trend
-reverses, four hours elapse or entry-candle data becomes unavailable. Fresh account
-and quote checks continue. Existing account/portfolio loss locks, manual flatten,
-liquidation checks and execution-repair safeguards retain their authority.
+`SIMPLE_EXIT_POLICY=fixed_roe` uses the hosted brackets and a 90-minute holding
+limit measured from the recorded entry time. The bot submits a reduce-only close
+on the first eligible monitor pass at or after the deadline, regardless of the
+return. The limit applies to fixed-return trades already open at restart. Fresh
+account and quote checks continue. Existing account and portfolio loss locks,
+manual flatten, liquidation checks and execution-repair safeguards retain their
+authority.
 
 The live entry places two exchange-hosted close-all conditional orders, using
 mark price: STOP_MARKET at the loss threshold and TAKE_PROFIT_MARKET at the gain
@@ -29,17 +31,16 @@ take-profit is journaled once, the flat position is verified and remaining hoste
 protection is cancelled. Restart checks both brackets. Protection left over from
 an earlier trade cannot authorize a new entry on that symbol.
 
-Old positions retain their recorded exits and original stops. Changing the new
-entry policy does not widen an already open position's risk. The default remains
-PAPER with the previous trend exit policy until locally configured and authorized.
+Open fixed-return positions keep their recorded bracket prices and use their
+recorded entry times for the timer. The installation defaults to PAPER and uses
+the trend exit policy until locally configured and authorized.
 No Telegram command can activate this LIVE policy or increase financial limits.
 
 ## Selection across up to 100 liquid coins
 
 The runtime considers up to 100 liquid, eligible USDT perpetual crypto markets,
 ranked into the scan pool by trailing quote volume. Stablecoins, excluded symbols,
-recent listings and BTC are filtered before the pool is filled. ETH is also
-reserved when the separate funding hedge is enabled. If fewer than 100 markets
+recent listings and BTC are filtered before the pool is filled. If fewer than 100 markets
 meet the existing liquidity and metadata requirements, it reports the actual
 number rather than inventing candidates.
 
@@ -75,7 +76,7 @@ local source/configuration/account authorization. Existing risk locks, equity
 anchors, cooldowns, trades and leverage are preserved. A current loss cooldown
 continues until its ordinary expiry and health checks.
 
-Focused tests cover threshold symmetry, outward rounding, no ordinary early exit,
+Focused tests cover threshold symmetry, outward rounding, the 90-minute boundary,
 portfolio emergencies, both hosted orders, original-identity recovery, partial
 failures, winner number 100, cost/depth/cooldown rejection, full-pool integration,
 exact dispatch binding and the settings migration. Passing checks establish

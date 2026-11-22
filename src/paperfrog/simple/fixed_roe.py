@@ -10,6 +10,7 @@ from paperfrog.domain.types import SafeError
 TARGET = Decimal("0.05")
 LEVERAGE = 2
 PRICE_FRACTION = TARGET / LEVERAGE
+MAX_HOLD_MINUTES = 90
 
 
 def target(position: dict[str, Any], *, profit: bool) -> Decimal:

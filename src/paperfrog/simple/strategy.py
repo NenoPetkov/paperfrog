@@ -403,8 +403,12 @@ def exit_reason(
     rules: Rules = RULES,
 ) -> str | None:
     if position.get("exit_policy") == "fixed_roe":
-        from .fixed_roe import reason
-        return reason(position, mark)
+        from .fixed_roe import MAX_HOLD_MINUTES, reason
+
+        bracket = reason(position, mark)
+        if bracket is None and now_ms - int(position["opened_ms"]) >= MAX_HOLD_MINUTES * 60_000:
+            return f"{MAX_HOLD_MINUTES}-minute holding limit reached"
+        return bracket
     side = int(position["side"])
     if side * (mark - float(position["stop_price"])) <= 0:
         return "protective stop or volatility trailing stop reached"

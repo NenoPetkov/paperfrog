@@ -41,7 +41,6 @@ def strategy_hash(s: Settings) -> str:
         "minute.py",
         "market_trend.py",
         "momentum.py",
-        "carry.py",
         "fixed_roe.py",
         "selection.py",
     ):

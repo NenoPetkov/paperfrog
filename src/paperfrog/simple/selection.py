@@ -92,11 +92,7 @@ async def select_best(
         if unavailable:
             rejected[symbol] = unavailable
             continue
-        if (
-            symbol == "BTCUSDT"
-            or (s.simple_carry_enabled and symbol == "ETHUSDT")
-            or symbol in s.denylist
-        ):
+        if symbol == "BTCUSDT" or symbol in s.denylist:
             rejected[symbol] = "symbol reserved or excluded"
             continue
         if float(row.get("daily_volume", 0)) < s.min_daily_quote_volume:

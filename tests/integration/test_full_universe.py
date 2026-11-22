@@ -115,12 +115,12 @@ async def test_missing_or_old_candles_do_not_receive_a_live_quote_permission(
     assert e.request.await_count == 0
 
 
-async def test_full_scan_really_has_one_hundred_and_excludes_reserved_btc_eth(
+async def test_full_scan_really_has_one_hundred_and_excludes_btc_reference(
     settings, monkeypatch
 ):
     monkeypatch.setattr(time, "time", lambda: NOW / 1000)
-    s = live_settings(settings, **options(), simple_carry_enabled=True)
-    pool = [f"C{i:03}USDT" for i in range(120)] + ["BTCUSDT", "ETHUSDT"]
+    s = live_settings(settings, **options())
+    pool = ["BTCUSDT", "ETHUSDT", *(f"C{i:03}USDT" for i in range(120))]
     metadata = [
         {
             "symbol": symbol,
@@ -159,8 +159,8 @@ async def test_full_scan_really_has_one_hundred_and_excludes_reserved_btc_eth(
     try:
         result = await scan(e, s)
         assert len(result["symbols"]) == 100
-        assert set(result["symbols"]) == set(pool[:100])
-        assert "BTCUSDT" not in result["symbols"] and "ETHUSDT" not in result["symbols"]
+        assert set(result["symbols"]) == set(pool[1:101])
+        assert "BTCUSDT" not in result["symbols"] and "ETHUSDT" in result["symbols"]
     finally:
         await e.close()
 

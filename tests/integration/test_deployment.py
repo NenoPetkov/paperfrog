@@ -96,26 +96,6 @@ def test_deployment_rejects_changed_risk_or_mode(tmp_path):
         ops.compare(settings.model_copy(update={"trading_mode": "live"}), previous)
 
 
-def test_previous_config_schema_allows_only_disabled_carry_default(tmp_path):
-    settings = Settings(_env_file=None)
-    values = settings.public()
-    values.pop("simple_carry_enabled")
-    context = {
-        **ops.context(settings),
-        "config_hash": hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest(),
-    }
-    previous = tmp_path / "previous.json"
-    previous.write_text(json.dumps(context))
-    ops.compare(settings, previous)
-    for update in (
-        {"simple_carry_enabled": True},
-        {"risk_per_trade": 0.001},
-        {"trading_mode": "live"},
-    ):
-        with pytest.raises(ops.DeploymentError):
-            ops.compare(settings.model_copy(update=update), previous)
-
-
 def test_startup_wait_accepts_preserved_cooldown_without_reset(monkeypatch, capsys):
     settings = Settings(_env_file=None)
     status = {
@@ -244,28 +224,44 @@ def test_idle_startup_requires_new_scan_and_successful_monitor(
             ops.wait_online(settings, 1)
 
 
-def test_previous_schema_with_live_carry_accepts_only_default_trend_policy(tmp_path, settings):
-    from test_simple_live import live_settings
+def test_retiring_old_setting_requires_unchanged_context_and_no_pending_hedge(tmp_path, monkeypatch):
+    from paperfrog.storage.database import Store
 
-    s = live_settings(
-        settings,
-        simple_entry_profile="momentum",
-        simple_entry_timeframe="5m",
-        simple_carry_enabled=True,
-    )
-    values = s.public()
-    values.pop("simple_exit_policy")
+    monkeypatch.chdir(tmp_path)
+    env = tmp_path / ".env"
+    carry_line = "export SIMPLE_CARRY_ENABLED = false\r\n"
+    preserved = "# Settings\r\nRISK_PER_TRADE=0.002\r\n"
+    env.write_bytes((carry_line + preserved).encode())
+    s = Settings(_env_file=None)
+    values = {**s.public(), "simple_carry_enabled": False}
     previous = {
         **ops.context(s),
         "config_hash": hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest(),
     }
     path = tmp_path / "previous.json"
     path.write_text(json.dumps(previous))
-    ops.compare(s, path)
-    with pytest.raises(ops.DeploymentError):
-        ops.compare(s.model_copy(update={"simple_exit_policy": "fixed_roe"}), path)
-    with pytest.raises(ops.DeploymentError):
-        ops.compare(s.model_copy(update={"risk_per_trade": 0.001}), path)
+    with pytest.raises(ops.DeploymentError, match="configuration changed"):
+        ops.compare(s, path)
+    store = Store(tmp_path / "state/simple/paperfrog.sqlite")
+    try:
+        store.put("carry_cycles", {"BTCUSDT": {"phase": "SPOT"}})
+        with pytest.raises(ops.DeploymentError, match="existing funding hedges"):
+            ops.retire_carry(tmp_path, path, check_only=True)
+        store.put("carry_cycles", {"BTCUSDT": {"phase": "CLOSED"}})
+        ops.retire_carry(tmp_path, path, check_only=True)
+        assert env.read_bytes() == (carry_line + preserved).encode()
+        assert json.loads(path.read_text()) == previous
+        env.write_bytes((carry_line + "RISK_PER_TRADE=0.001\n").encode())
+        with pytest.raises(ops.DeploymentError, match="configuration changed"):
+            ops.retire_carry(tmp_path, path, check_only=False)
+        env.write_bytes((carry_line + preserved).encode())
+        ops.retire_carry(tmp_path, path, check_only=False)
+        assert env.read_bytes() == preserved.encode()
+        assert env.stat().st_mode & 0o077 == 0
+        assert json.loads(path.read_text()) == ops.context(s)
+        assert store.get("carry_cycles") == {"BTCUSDT": {"phase": "CLOSED"}}
+    finally:
+        store.engine.dispose()
 
 
 @pytest.mark.parametrize("confirmed_short", [False, True])

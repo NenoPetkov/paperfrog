@@ -28,10 +28,9 @@ from .analysis import refresh_reports
 from .authorization import directory, verify_simple_arm
 from .bitcoin import BTC, MINUTE_BARS, MINUTE_MS, closed_reference, fast_reference, pair_features
 from .blockers import explain
-from .carry import Carry
-from .carry import positions as carry_positions
 from .data import candles, funding, normalize, quote_snapshot, scan
 from .engine import Engine
+from .fixed_roe import MAX_HOLD_MINUTES
 from .live_broker import LiveBroker
 from .market_trend import day_context, market_context
 from .market_trend import entry_gate as market_entry_gate
@@ -58,7 +57,6 @@ class SimpleService:
         )
         self.exchange = BinanceAdapter(s)
         self.engine: Engine | None = None
-        self.carry: Carry | None = None
         self.rows: dict[str, dict[str, Any]] = {}
         self.held_rows: dict[str, dict[str, Any]] = {}
         self.context_rows: dict[str, dict[str, Any]] = {}
@@ -142,10 +140,6 @@ class SimpleService:
             self.store.transition(State.PAUSED, "operator requested closing all positions")
             for symbol in list(self.engine.positions()):
                 await self.engine.close(symbol, self.now_ms(), "operator requested flatten")
-            if self.carry is not None:
-                await self.carry.tick(entries=False, flatten=True)
-                if any(c["phase"] != "CLOSED" for c in self.carry.cycles().values()):
-                    return False
             return not await self.engine.broker.positions()
 
     async def strategy_control(self, choice: str | None) -> str:
@@ -173,22 +167,11 @@ class SimpleService:
         positions = (
             self.engine.positions() if self.engine else self.store.get("simple_positions", {})
         )
-        carry_text = ""
-        if self.s.simple_carry_enabled:
-            result = self.store.get("carry_status", {})
-            carry_text = f"\nFunding carry LIVE: {result.get('state', 'starting')}"
-            if result.get("reason"):
-                carry_text += f" — {result['reason']}"
-            if command == "/positions":
-                for symbol, cycle in self.store.get("carry_cycles", {}).items():
-                    if cycle.get("phase") != "CLOSED":
-                        carry_text += (f"\n{symbol}: spot {cycle.get('spot_quantity', '0')}; "
-                                       f"short futures {cycle.get('future_quantity', '0')}; {cycle['phase']}")
         if command == "/status":
             policy = "\n" + rotation.describe(self.store, self.s.display_timezone) if rotation.streak_enabled(self.store) else ""
-            return status_text(self.store.get("state", State.BOOTING), positions) + policy + carry_text
+            return status_text(self.store.get("state", State.BOOTING), positions) + policy
         if command == "/positions":
-            return positions_text(positions) + carry_text
+            return positions_text(positions)
         return await self.diagnostics(command)
 
     async def diagnostics(self, command: str) -> str:
@@ -226,7 +209,11 @@ class SimpleService:
                 "strategy_scope": "consecutive_results" if rotation.streak_enabled(self.store) else "per_trade" if rotation.selection(self.store)["auto"] else "manual",
                 "historical_learning": self.store.get(learning.KEY, {}),
                 "learning_research": self.store.get("simple_learning_research", {}),
-                "holding_limit_hours": None if self.s.simple_exit_policy == "fixed_roe" else rotation.hold_hours(self.store, self.s),
+                "holding_limit_hours": (
+                    MAX_HOLD_MINUTES / 60
+                    if self.s.simple_exit_policy == "fixed_roe"
+                    else rotation.hold_hours(self.store, self.s)
+                ),
                 "gross_margin_targets": {"profit": rotation.parameters(self.store)["profit_roe"] if rotation.streak_enabled(self.store) else 0.05, "loss": -rotation.parameters(self.store)["stop_roe"] if rotation.streak_enabled(self.store) else -0.05, "leverage": 2} if self.s.simple_exit_policy == "fixed_roe" else None,
                 "streak_policy": rotation.parameters(self.store),
                 "confidence": {
@@ -240,7 +227,6 @@ class SimpleService:
                 "entry_profile": self.s.simple_entry_profile,
                 "exit_policy": self.s.simple_exit_policy,
                 "candidate_ranking": self.store.get("simple_candidate_ranking"),
-                "funding_carry": self.store.get("carry_status", {"enabled": self.s.simple_carry_enabled}),
                 "momentum_timing": self.store.get("simple_momentum_timing"),
                 "entry_timeframe": self.entry_timeframe,
                 "ai_review_minutes": self.s.simple_ai_review_minutes if self.s.simple_ai_enabled else None,
@@ -253,7 +239,7 @@ class SimpleService:
                 "scan_pool_count": len(self.store.get("simple_pool", [])),
                 "momentum_entry_policy": "bidirectional_streak" if rotation.streak_enabled(self.store) else self.s.simple_momentum_entry_policy,
                 "selected": self.selected,
-                "open_positions": list(dict.fromkeys([*(self.engine.positions() if self.engine else {}), *carry_positions(self.store)])),
+                "open_positions": list(self.engine.positions()) if self.engine else [],
                 "equity": self.store.get("anchors", {}).get("equity"),
                 "loss_lock": self.store.get("risk_lock"),
                 "daily_entry_cap": self.s.max_strategy_entries_per_day,
@@ -814,15 +800,12 @@ class SimpleService:
                 if engine is None:
                     raise SafeError("simple engine unavailable")
                 if isinstance(engine.broker, LiveBroker):
-                    if self.carry is not None:
-                        async with self.mutex:
-                            await self.carry.tick()
                     await engine.broker.refresh()
                     await engine.broker.refresh_funding(self.now_ms())
                     if self.store.get("state") == State.ERROR_SAFE:
                         async with self.mutex:
                             await engine.recover_execution()
-                symbols = list(dict.fromkeys([*engine.positions(), *self.selected, *carry_positions(self.store)]))
+                symbols = list(dict.fromkeys([*engine.positions(), *self.selected]))
                 semaphore = asyncio.Semaphore(3)
 
                 async def one(symbol: str, semaphore: asyncio.Semaphore = semaphore) -> Quote:
@@ -874,8 +857,6 @@ class SimpleService:
                         self.store.transition(State.PAUSED, "local emergency close requested")
                         for symbol in list(engine.positions()):
                             await engine.close(symbol, now, "local emergency flatten requested")
-                        if self.carry is not None:
-                            await self.carry.tick(entries=False, flatten=True)
                         if not await engine.broker.positions():
                             self.store.put("local_flatten_request", None)
                             self.store.audit("simple_flatten_verified", {"operation": operation})
@@ -1043,10 +1024,6 @@ class SimpleService:
                 self.engine = Engine(
                     self.s, self.store, self.exchange.filters, self.rules, broker=live_broker
                 )
-                if self.s.simple_carry_enabled and live_broker is not None:
-                    self.carry = Carry(self.s, self.store, live_broker)
-                    await self.carry.tick(entries=False)
-                    await live_broker.refresh()
                 rotation.initialize(self.store, self.engine.strategy, self.now_ms())
                 if self.s.simple_entry_profile.startswith("momentum") and not rotation.streak_enabled(self.store):
                     state = rotation.selection(self.store)

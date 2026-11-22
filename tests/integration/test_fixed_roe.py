@@ -90,17 +90,16 @@ async def opened(settings, store, filters, side=1, monkeypatch=None):
 
 
 @pytest.mark.parametrize("side", [-1, 1])
-def test_fixed_exit_waits_through_trend_reversal_time_limit_and_small_moves(side):
+def test_fixed_exit_waits_for_a_bracket_or_the_90_minute_deadline(side):
     p = position(side)
-    for now in (1000, 4 * 3600000, 30 * 86400000):
-        for mark in (97.51, 99, 100, 101, 102.49):
-            assert (
-                exit_reason(p, mark, now, {"trend_atr": -side, "previous_trend_atr": -side}, RULES)
-                is None
-            )
-            assert tighten_stop(p, mark, 1, RULES) == p["stop_price"]
-    assert "-5%" in exit_reason(p, p["stop_price"], 1000, None, RULES)
-    assert "+5%" in exit_reason(p, p["take_profit_price"], 1000, None, RULES)
+    p["opened_ms"] = 123_456
+    deadline = p["opened_ms"] + 90 * 60_000
+    for mark in (97.51, 99, 100, 101, 102.49):
+        assert exit_reason(p, mark, deadline - 1, {"trend_atr": -side}, RULES) is None
+        assert exit_reason(p, mark, deadline, None, RULES) == "90-minute holding limit reached"
+        assert tighten_stop(p, mark, 1, RULES) == p["stop_price"]
+    assert "-5%" in exit_reason(p, p["stop_price"], deadline - 1, None, RULES)
+    assert "+5%" in exit_reason(p, p["take_profit_price"], deadline - 1, None, RULES)
 
 
 @pytest.mark.parametrize("side", [-1, 1])
@@ -150,8 +149,7 @@ async def test_live_entry_has_both_hosted_brackets_and_sized_loss_budget(
         ) == D(str(t["stop_price"]))
         risk = store.rows("entries")[0]["risk"]
         assert risk <= float(engine.broker.equity()) * engine.s.risk_per_trade
-        # Five hours, reversed candles and profit below threshold do not close it.
-        later = now + 5 * 3600000
+        later = now + 89 * 60_000
         q = Quote("SOLUSDT", D("99.99"), D("100.01"), D(100000), D(100000), D(100), later)
         engine.broker.quotes["SOLUSDT"] = q
         monkeypatch.setattr(engine.broker, "now_ms", lambda: later)
@@ -163,6 +161,48 @@ async def test_live_entry_has_both_hosted_brackets_and_sized_loss_budget(
         await engine.monitor(later, {}, awaiting_initial_scan=False)
         assert not engine.positions() and sim.quantity == 0
         assert not store.get("live_takes") and not store.get("live_stops")
+    finally:
+        await adapter.close()
+
+
+async def test_expired_fixed_position_closes_after_restart_even_if_first_ioc_is_partial(
+    settings, store, filters, monkeypatch
+):
+    from paperfrog.simple.engine import Engine
+    from paperfrog.simple.live_broker import LiveBroker
+
+    engine, sim, adapter, _, _ = await opened(settings, store, filters)
+    try:
+        symbol = "SOLUSDT"
+        deadline = engine.positions()[symbol]["opened_ms"] + 90 * 60_000
+        now = deadline + 1
+        broker = LiveBroker(engine.s, store, adapter)
+        monkeypatch.setattr(broker, "now_ms", lambda: now)
+        restored = Engine(engine.s, store, filters, broker=broker)
+        await broker.preflight()
+        await restored.restore()
+
+        async def monitor():
+            await restored.quote(
+                Quote(symbol, D("99.99"), D("100.01"), D(100000), D(100000), D(100), now),
+                now,
+            )
+            await restored.monitor(now, {}, awaiting_initial_scan=True)
+
+        original_quantity = sim.quantity
+        sim.reduce_fraction = D(".5")
+        await monitor()
+        assert 0 < sim.quantity < original_quantity
+        assert store.get("live_takes") and store.get("live_stops")
+
+        now += 5000
+        sim.reduce_fraction = D(1)
+        await monitor()
+        assert sim.quantity == 0 and not restored.positions()
+        assert not store.get("live_takes") and not store.get("live_stops")
+        closed, = store.get("simple_closed")
+        assert closed["reason"] == "90-minute holding limit reached"
+        assert await restored.coordinator.reconcile()
     finally:
         await adapter.close()
 

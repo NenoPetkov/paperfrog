@@ -31,8 +31,8 @@ class DeploymentError(Exception):
     """An operator-facing message containing no configuration or credentials."""
 
 
-def settings() -> Settings:
-    s = load_settings()
+def settings(*, env_file: Path | None = None) -> Settings:
+    s = load_settings() if env_file is None else Settings(_env_file=env_file)
     configure(s)
     if s.strategy_profile != "simple":
         raise DeploymentError("This deployment workflow supports the simple profile only.")
@@ -55,7 +55,7 @@ def context(s: Settings) -> dict[str, str]:
     }
 
 
-def compare(s: Settings, path: Path) -> None:
+def compare(s: Settings, path: Path, *, retiring_carry: bool = False) -> None:
     previous = json.loads(path.read_text())
     if s.trading_mode != previous.get("mode"):
         raise DeploymentError("Mode, account or configuration changed; deployment cannot authorize that change.")
@@ -64,10 +64,11 @@ def compare(s: Settings, path: Path) -> None:
     variants = [s.public()]
     if s.simple_exit_policy == "trend":
         variants.append({k:v for k,v in s.public().items() if k != "simple_exit_policy"})
-    if not s.simple_carry_enabled:
-        variants += [{k:v for k,v in values.items() if k != "simple_carry_enabled"} for values in list(variants)]
     if s.simple_momentum_entry_policy == "baseline":
         variants += [{k:v for k,v in values.items() if k != "simple_momentum_entry_policy"} for values in list(variants)]
+    if retiring_carry:
+        variants += [{**values, "simple_carry_enabled": enabled}
+                     for values in variants for enabled in (False, True)]
     for values in variants:
         legacy = {**context(s), "config_hash": hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()}
         if previous == legacy:
@@ -90,6 +91,46 @@ def assert_idle(root: Path) -> None:
                 fcntl.flock(stream, fcntl.LOCK_UN)
 
 
+def retire_carry(root: Path, previous: Path, *, check_only: bool) -> None:
+    """Remove the old release's dotenv key after checking its ledger and account binding."""
+    if not check_only:
+        assert_idle(root)
+    env = root / ".env"
+    old_key = re.compile(rb"^\s*(?:export\s+)?SIMPLE_CARRY_ENABLED\s*=", re.IGNORECASE)
+    revised = b"".join(line for line in env.read_bytes().splitlines(keepends=True)
+                       if not old_key.match(line))
+    fd, name = tempfile.mkstemp(prefix=".env.release-", dir=root)
+    staged = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(revised)
+            stream.flush()
+            os.fsync(stream.fileno())
+        s = settings(env_file=staged)
+        compare(s, previous, retiring_carry=True)
+        ledger = directory(s) / "paperfrog.sqlite"
+        if ledger.exists():
+            conn = sqlite3.connect(ledger.resolve().as_uri() + "?mode=ro", uri=True)
+            try:
+                row = conn.execute("SELECT value FROM kv WHERE key='carry_cycles'").fetchone()
+                cycles = json.loads(row[0]) if row else {}
+                spot_table = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='carry_spot_orders'"
+                ).fetchone()
+                unresolved = spot_table and conn.execute(
+                    "SELECT 1 FROM carry_spot_orders WHERE result IS NULL LIMIT 1"
+                ).fetchone()
+                if unresolved or any(c.get("phase") != "CLOSED" for c in cycles.values()):
+                    raise DeploymentError("Resolve existing funding hedges before removing their monitor.")
+            finally:
+                conn.close()
+        if not check_only:
+            staged.replace(env)
+            previous.write_text(json.dumps(context(s)))
+    finally:
+        staged.unlink(missing_ok=True)
+
+
 def strict_auto(root: Path, s: Settings) -> None:
     """Explicit local reduction of entry permission, preserving all financial state."""
     from paperfrog.simple import rotation
@@ -109,7 +150,7 @@ def strict_auto(root: Path, s: Settings) -> None:
         store.engine.dispose()
 
 
-def activate_momentum(root: Path, s: Settings, previous: Path, profile: str, hold: int, carry: bool = False) -> None:
+def activate_momentum(root: Path, s: Settings, previous: Path, profile: str, hold: int) -> None:
     """Explicit operator-requested LIVE migration; no account, leverage or lock reset."""
     from paperfrog.simple.momentum import PROFILES
     from paperfrog.simple.strategy import require_execution
@@ -129,13 +170,11 @@ def activate_momentum(root: Path, s: Settings, previous: Path, profile: str, hol
     try:
         if (store.get("reconciled") is not True or store.get("simple_positions")
                 or store.get("simple_pending") or store.get("simple_closing")
-                or any(c.get("phase") != "CLOSED" for c in store.get("carry_cycles", {}).values())
                 or store.unresolved_orders()
                 or any(Decimal(str(q)) != 0 for q in store.get("expected_positions", {}).values())):
             raise DeploymentError("Momentum migration requires a flat reconciled account with no pending orders; existing positions are not altered.")
         updates = {
             "simple_entry_profile": profile, "simple_entry_mode": "trend",
-            "simple_carry_enabled": carry,
             "simple_entry_timeframe": "5m", "simple_ai_review_minutes": 15,
             "simple_max_hold_hours": hold, "simple_selected_count": 10,
             "simple_btc_reference_enabled": False, "simple_market_trend_enabled": False,
@@ -145,7 +184,7 @@ def activate_momentum(root: Path, s: Settings, previous: Path, profile: str, hol
             # restores the existing quote-liquidity cap; never round risk up.
             "simple_sizing_mode": "margin",
             "simple_position_margin_cap": min(s.simple_position_margin_cap, 0.1),
-            "max_concurrent_strategy_trades": min(s.max_concurrent_strategy_trades, 4 if carry else 2),
+            "max_concurrent_strategy_trades": min(s.max_concurrent_strategy_trades, 2),
             "max_strategy_entries_per_day": min(s.max_strategy_entries_per_day, 12),
             "max_entries_per_symbol_per_day": min(s.max_entries_per_symbol_per_day, 2),
             "max_spread": min(s.max_spread, 0.0003),
@@ -203,8 +242,7 @@ def activate_fixed_roe(root: Path, s: Settings, previous: Path, *, confirmed_sho
     store = Store(directory(s) / "paperfrog.sqlite")
     try:
         if (store.get("reconciled") is not True or store.get("simple_pending") or store.get("simple_closing")
-                or store.unresolved_orders()
-                or any(c.get("phase") not in {"OPEN", "CLOSED"} for c in store.get("carry_cycles", {}).values())):
+                or store.unresolved_orders()):
             raise DeploymentError("Resolve pending execution before changing the new-entry policy.")
         for trade in store.get("simple_positions", {}).values():
             if not (trade.get("entry_context", {}).get("entry_profile") == "momentum"
@@ -360,6 +398,7 @@ def read_status(s: Settings) -> dict[str, Any]:
         "entry_timeframe": status.get("entry_timeframe"),
         "entry_profile": status.get("entry_profile"),
         "exit_policy": status.get("exit_policy"),
+        "holding_limit_hours": status.get("holding_limit_hours"),
         "candidate_ranking": ({**{k:status["candidate_ranking"].get(k) for k in
                                 ("asof_ms", "completed_ms", "entry_timeframe", "streak_revision", "pool_size", "usable_size", "quote_checked_count", "selected")},
                               "ranked_count":len(status["candidate_ranking"].get("ranked",[])),
@@ -371,7 +410,6 @@ def read_status(s: Settings) -> dict[str, Any]:
         "entry_strategy": status.get("strategy"),
         "streak_policy": status.get("streak_policy"),
         "momentum_timing": status.get("momentum_timing"),
-        "funding_carry": status.get("funding_carry", {"enabled": False}),
         "scan_pool_count": status.get("scan_pool_count"),
         "settings_match": status.get("loaded_settings") == s.simple_parameters(),
         "live_armed": verify_simple_arm(s) if s.trading_mode == "live" else False,
@@ -421,7 +459,6 @@ def main() -> None:
     momentum.add_argument("--profile", required=True)
     momentum.add_argument("--hold-hours", type=int, required=True)
     momentum.add_argument("--confirm", required=True)
-    momentum.add_argument("--with-carry", action="store_true")
     fixed = commands.add_parser("activate-fixed-roe")
     fixed.add_argument("context", type=Path)
     fixed.add_argument("--confirm", required=True)
@@ -430,6 +467,9 @@ def main() -> None:
     entry_filter.add_argument("--confirm", required=True)
     commands.add_parser("context").add_argument("--require-arm", action="store_true")
     commands.add_parser("compare").add_argument("path", type=Path)
+    retirement = commands.add_parser("retire-carry")
+    retirement.add_argument("path", type=Path)
+    retirement.add_argument("--check-only", action="store_true")
     commands.add_parser("rearm").add_argument("path", type=Path)
     commands.add_parser("backup").add_argument("path", type=Path)
     commands.add_parser("wait").add_argument("--timeout", type=int, default=240)
@@ -448,6 +488,9 @@ def main() -> None:
         return
     if args.command == "backup":
         backup(root, args.path)
+        return
+    if args.command == "retire-carry":
+        retire_carry(root, args.path, check_only=args.check_only)
         return
     s = settings()
     if args.command == "activate-streak":
@@ -470,7 +513,7 @@ def main() -> None:
     elif args.command == "activate-momentum":
         if args.confirm != "ACTIVATE LIVE MOMENTUM":
             raise DeploymentError("Explicit local momentum activation confirmation required.")
-        activate_momentum(root, s, args.context, args.profile, args.hold_hours, args.with_carry)
+        activate_momentum(root, s, args.context, args.profile, args.hold_hours)
     elif args.command == "activate-fixed-roe":
         if args.confirm != "SET LIVE FIXED ROE":
             raise DeploymentError("Explicit local fixed-return activation confirmation required.")

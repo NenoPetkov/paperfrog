@@ -60,22 +60,13 @@ scan. Software checks do not demonstrate a profitable trading strategy.
 ## Fixed margin-return policy
 
 The [fixed-ROE and full-pool guide](docs/FIXED_ROE_100_COIN_SELECTION.md) documents
-new entries with exchange-hosted +/-5% gross margin-return exits at 2x, one best
-eligible candidate assessed across up to 100 liquid markets, and disabled OpenAI
-reviews. Existing positions and account risk safeguards retain their original state.
+entries with exchange-hosted gross margin-return brackets at 2x, one best
+eligible candidate across up to 100 liquid markets, and disabled OpenAI reviews.
+The 90-minute holding limit also applies to open fixed-return positions.
 
 The [confirmed-short entry policy](docs/CONFIRMED_SHORT_MOMENTUM.md) documents
 the optional tighter momentum entries, the positive requested-month replay,
 and the failed September validation accepted by the operator.
-
-## LIVE momentum and funding hedge
-
-The [combined runtime and operations guide](docs/LIVE_MOMENTUM_CARRY.md) describes
-five-minute momentum plus fixed BTC/ETH spot/perpetual hedges sharing LIVE
-authorization, financial locks and risk budgets. Carry is a local opt-in; PAPER
-remains the installation default. Account-specific spot-market permissions can
-block hedge entries independently of momentum. The execution implementation is
-separate from the offline research engine below.
 
 The [November 9 entry-timing audit](docs/MOMENTUM_ENTRY_TIMING_2026-11-09.md)
 documents earlier closed-candle confirmation, a sixty-minute entry window and
@@ -833,9 +824,8 @@ trading ledger and the separate learning data remain in their existing paths.
 
 The deployed momentum rules fetch 288 15-minute bars from Binance for each
 context scan, covering 72 hours. The 5-minute momentum path fetches 144 bars
-when enabled. Carry evaluates 30 days of funding rates from Binance. Research
-that needs archived candles can extract the relevant archive into the `raw`
-directory of a separate data lake with `tar --zstd -xf`.
+when enabled. Research that needs archived candles can extract the relevant
+archive into the `raw` directory of a separate data lake with `tar --zstd -xf`.
 
 The simple profile can run the same current rules on Binance production or testnet.
 For a Futures Credits account, set `FUTURES_ACCOUNT_MODE=credits` and
