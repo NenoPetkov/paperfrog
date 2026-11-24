@@ -116,14 +116,15 @@ class LiveBroker:
                 require_strategy_order(self.store, order, self.now_ms())
                 if not permission.get("trade_id"):
                     raise EntryVeto("active auto probe reservation missing")
-            size_error = EntryVeto if self.s.simple_sizing_mode == "equity_range" else SafeError
+            # These checks run before submission. A smaller budget vetoes this entry
+            # without turning it into an order that needs exchange reconciliation.
             if order.quantity * order.limit_price / 2 > self.available:
-                raise size_error("available margin insufficient")
+                raise EntryVeto("available margin insufficient")
             if self.s.simple_sizing_mode in {"margin", "equity_range"}:
                 notional = order.quantity * order.limit_price
                 equity = self.equity()
                 if notional > equity * Decimal(str(self.s.simple_position_margin_cap * 2)):
-                    raise size_error("position margin cap exceeded")
+                    raise EntryVeto("position margin cap exceeded")
                 occupied = sum(
                     (
                         abs(Decimal(row["positionAmt"])) * Decimal(row["markPrice"])
@@ -132,9 +133,9 @@ class LiveBroker:
                     Decimal(0),
                 )
                 if occupied + notional > equity * Decimal(str(self.s.simple_total_margin_cap * 2)):
-                    raise size_error("total margin cap exceeded")
+                    raise EntryVeto("total margin cap exceeded")
                 if notional * (Decimal("0.5") + Decimal(str(self.s.fee_rate))) > self.available:
-                    raise size_error("available margin insufficient after estimated entry fee")
+                    raise EntryVeto("available margin insufficient after estimated entry fee")
                 if self.s.simple_sizing_mode == "equity_range":
                     quote = self.quotes.get(order.symbol)
                     if (

@@ -6,7 +6,7 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
-from paperfrog.domain.types import Quote, SafeError, State, UnknownOrder
+from paperfrog.domain.types import EntryVeto, Quote, SafeError, State, UnknownOrder
 from paperfrog.exchange.binance import BinanceAdapter
 from paperfrog.settings import Settings
 from paperfrog.simple.authorization import arm_simple, directory, verify_simple_arm
@@ -351,15 +351,15 @@ async def test_margin_broker_rechecks_remaining_budget_before_submission(setting
         limit_price=Decimal("100"),
     )
     sim.quantity = Decimal("6")
-    with pytest.raises(SafeError, match="total margin cap"):
+    with pytest.raises(EntryVeto, match="total margin cap"):
         await engine.broker.submit(order)
     assert not any(method == "POST" for method, _ in sim.calls)
     sim.quantity = Decimal(0)
-    with pytest.raises(SafeError, match="position margin cap"):
+    with pytest.raises(EntryVeto, match="position margin cap"):
         await engine.broker.submit(order.model_copy(update={"quantity": Decimal("9")}))
     assert not any(method == "POST" for method, _ in sim.calls)
     sim.available = "100"
-    with pytest.raises(SafeError, match="estimated entry fee"):
+    with pytest.raises(EntryVeto, match="estimated entry fee"):
         await engine.broker.submit(order.model_copy(update={"quantity": Decimal("2")}))
     assert not any(method == "POST" for method, _ in sim.calls)
     await adapter.close()
@@ -450,7 +450,7 @@ async def test_equity_range_does_not_make_a_subminimum_trade_when_risk_is_tight(
 async def test_equity_range_gateway_rejects_bypass_of_floor_and_ceiling(
     settings, store, filters, quantity
 ):
-    from paperfrog.domain.types import EntryVeto, Order
+    from paperfrog.domain.types import Order
 
     engine, sim, adapter, row, now = await setup_engine(
         settings, store, filters, **equity_range_options()
@@ -472,25 +472,37 @@ async def test_equity_range_gateway_rejects_bypass_of_floor_and_ceiling(
         await adapter.close()
 
 
-async def test_equity_range_rechecks_cash_before_submission_and_releases_local_veto(
-    settings, store, filters
+@pytest.mark.parametrize(
+    ("sizing", "budget_change", "reason"),
+    [
+        ("equity_range", {"available": "20"}, "available margin"),
+        ("margin", {"available": "1"}, "available margin"),
+        ("margin", {"equity": "300"}, "position margin cap"),
+    ],
+)
+async def test_dispatch_margin_veto_releases_reservation_without_blocking_the_bot(
+    settings, store, filters, sizing, budget_change, reason
 ):
     engine, sim, adapter, row, now = await setup_engine(
-        settings, store, filters, **equity_range_options()
+        settings, store, filters, **equity_range_options(simple_sizing_mode=sizing)
     )
     original = engine.broker.submit
 
-    async def changed_funds(order):
-        sim.available = "20"
+    async def changed_budget(order):
+        for field, value in budget_change.items():
+            setattr(sim, field, value)
         return await original(order)
 
-    engine.broker.submit = changed_funds
+    engine.broker.submit = changed_budget
     try:
-        with pytest.raises(SafeError, match="available margin"):
+        with pytest.raises(EntryVeto, match=reason):
             await engine.enter("SOLUSDT", row, now)
+        assert ("POST", "/fapi/v1/order") not in sim.calls
         assert not sim.quantity and not store.rows("entries")
         assert not store.unresolved_orders() and not store.get("simple_pending")
         assert store.rows("orders")[0]["state"] == "REJECTED"
+        veto = next(r for r in store.rows("audit") if r["kind"] == "entry_veto")
+        assert json.loads(veto["payload"])["submission_attempted"] is False
         assert store.get("state") == State.RUNNING and store.get("reconciled") is True
     finally:
         await adapter.close()
