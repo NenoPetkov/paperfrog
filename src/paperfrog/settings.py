@@ -78,7 +78,7 @@ class Settings(BaseSettings):
     simple_momentum_entry_policy: Literal["baseline", "confirmed_short"] = "baseline"
     simple_max_hold_hours: int = Field(4, ge=1, le=24)
     simple_exit_policy: Literal["trend", "fixed_roe"] = "trend"
-    simple_sizing_mode: Literal["risk", "margin", "equity_range"] = "risk"
+    simple_sizing_mode: Literal["risk", "margin", "equity_range", "staged"] = "risk"
     simple_position_margin_cap: float = Field(0.8, gt=0, le=0.8)
     simple_total_margin_cap: float = Field(1.0, gt=0, le=1.0)
     futures_account_mode: Literal["isolated", "credits"] = "isolated"
@@ -95,9 +95,13 @@ class Settings(BaseSettings):
     def validate_sizing_budget(self) -> Self:
         if self.simple_position_margin_cap > self.simple_total_margin_cap:
             raise ValueError("position margin cap exceeds total margin cap")
-        if self.simple_sizing_mode in {"margin", "equity_range"}:
+        if self.simple_sizing_mode in {"margin", "equity_range", "staged"}:
             if self.strategy_profile != "simple":
                 raise ValueError("margin sizing requires the simple profile")
+            if self.simple_sizing_mode == "staged" and (
+                self.simple_position_margin_cap != 0.20 or self.simple_exit_policy != "fixed_roe"
+            ):
+                raise ValueError("staged sizing requires fixed-return momentum and a 20% position cap")
             if self.simple_sizing_mode == "equity_range" and not (
                 0.1 <= self.simple_position_margin_cap <= 0.5
             ):

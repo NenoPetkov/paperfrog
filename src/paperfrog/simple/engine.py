@@ -9,14 +9,19 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import Connection
+from sqlalchemy import Connection, text
 
 from paperfrog.domain.types import Fill, Filters, Order, Quote, SafeError, State
 from paperfrog.execution.coordinator import Coordinator, client_id
 from paperfrog.paper.broker import PaperBroker
 from paperfrog.risk import activity
 from paperfrog.risk.engine import Health, Proposal, RiskEngine
-from paperfrog.risk.sizing import equity_margin_bounds, require_equity_margin_allocation
+from paperfrog.risk.sizing import (
+    equity_margin_bounds,
+    require_equity_margin_allocation,
+    require_staged_fill,
+    staged_quantity,
+)
 from paperfrog.settings import Settings
 from paperfrog.storage.database import Store
 
@@ -158,8 +163,13 @@ class Engine:
                 Decimal(str(s.fee_rate)),
                 s.slippage_bps,
                 0,
+                full_entry_only=s.simple_sizing_mode == "staged",
             )
         )
+        if s.simple_sizing_mode == "staged":
+            if broker is not None:
+                broker.require_authorization()
+            rotation.activate_staged(store, int(datetime.now(UTC).timestamp() * 1000))
         self.coordinator = Coordinator(self.broker, store, self.risk, filters)
         self.store.put("simple_rules", public_rules)
         self.store.put("simple_entry_mode", s.simple_entry_mode)
@@ -214,6 +224,17 @@ class Engine:
                 if symbol in self.positions():
                     continue
                 journal = self.store.get("trade:" + intent["id"], {})
+                if "sizing_equity" in intent and self.s.simple_sizing_mode == "staged":
+                    # submit_once persisted the terminal result before a possible process exit.
+                    key = client_id(intent["id"], symbol)
+                    with self.store.engine.connect() as conn:
+                        raw = conn.execute(text("SELECT result FROM orders WHERE id=:i"), {"i": key}).scalar()
+                    if raw:
+                        result = Fill.model_validate_json(raw)
+                        if (result.quantity == 0 and result.symbol == symbol and result.client_id == key
+                                and not result.exchange_id.startswith("local-veto-")):
+                            self.coordinator.finish_unfilled_entry(intent["id"], result)
+                            continue
                 if journal.get("execution_complete") is not True:
                     journal = await self.recover_pending_entry(symbol, intent, journal)
                 if (
@@ -302,6 +323,9 @@ class Engine:
             )
         ):
             raise SafeError("original entry fill is incomplete or changed; account remains paused")
+        if "sizing_equity" in intent:
+            require_staged_fill(Decimal(str(intent["sizing_equity"])), fill.quantity, fill.price,
+                                self.s.exchange_leverage)
         stop = self.store.get("live_stops", {}).get(symbol, {})
         trigger = self.filters[symbol].round_price(
             fill.price * (1 - Decimal(str(intent["stop_fraction"])) * fill.side)
@@ -1065,7 +1089,7 @@ class Engine:
         else:
             caps["liquidity"] = float(visible * q.mid) * self.s.max_participation
         notional = min(caps.values())
-        if self.s.simple_sizing_mode == "margin":
+        if self.s.simple_sizing_mode in {"margin", "staged"}:
             # Limits use current equity (USD/BNFCR aggregate), never the sum of
             # collateral asset rows. Available margin also bounds each live order.
             notional = min(
@@ -1091,12 +1115,22 @@ class Engine:
         )
         # A short limit is a minimum sale price. Use the conservative ask-side
         # price for its allocation too, so a better short fill cannot inflate size.
-        allocation_price = (
-            max(price, f.round_price(q.ask * Decimal("1.001")))
-            if self.s.simple_sizing_mode == "equity_range"
-            else price
-        )
+        allocation_price = price
+        if self.s.simple_sizing_mode == "equity_range":
+            allocation_price = max(price, f.round_price(q.ask * Decimal("1.001")))
+        elif self.s.simple_sizing_mode == "staged":
+            allocation_price = max(price, q.ask, q.mark)
         quantity = f.round_quantity(Decimal(str(notional)) / allocation_price)
+        if self.s.simple_sizing_mode == "staged":
+            try:
+                wanted = staged_quantity(self.broker.equity(), selected_strategy.get("margin_stage"),
+                                         self.s.exchange_leverage, q, price, f)
+                if wanted > quantity:
+                    raise SafeError("margin stage exceeds available liquidity, funds or risk budget")
+                quantity = wanted
+            except SafeError as exc:
+                self.store.audit("simple_entry_skipped", {"symbol": symbol, "reason": str(exc)})
+                return
         if quantity < f.min_quantity or quantity * price < f.min_notional:
             self.store.audit(
                 "simple_entry_skipped",
@@ -1164,6 +1198,11 @@ class Engine:
             activity_probe,
         )
         streak = rotation.parameters(self.store) if rotation.streak_enabled(self.store) else None
+        if self.s.simple_sizing_mode == "staged" and (
+            streak is None or streak["revision"] != selected_strategy["streak_revision"]
+            or rotation.selection(self.store)["epoch"] != selected_strategy["epoch"]
+        ):
+            raise SafeError("margin stage changed during sizing")
         profit_roe = streak["profit_roe"] if streak else 0.05
         stop_roe = streak["stop_roe"] if streak else 0.05
         intent: dict[str, Any] = {
@@ -1190,6 +1229,7 @@ class Engine:
             "opened_ms": now_ms,
             "stop_fraction": stop,
             "journal_version": 1,
+            **({"sizing_equity": equity} if self.s.simple_sizing_mode == "staged" else {}),
             "entry_context": {
                 "strategy": strategy_label,
                 "decision_side": normal_direction,
@@ -1340,6 +1380,8 @@ class Engine:
                 datetime.fromtimestamp(now_ms / 1000, UTC),
                 stop,
             )
+        if not fills:
+            return
         fill = fills[0]
         self.record_entry(symbol, fill, intent)
         self.notice(

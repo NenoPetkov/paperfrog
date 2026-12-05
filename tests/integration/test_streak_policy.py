@@ -356,3 +356,132 @@ def test_confidence_admits_weaker_signals_without_relaxing_safety_gates(store):
     settle_result(store, "loss", -1)
     assert classify(first, .001, policy_rules(EARLY_MOMENTUM_RULES, store))[1] == 0
     assert rotation.parameters(store)["profit_roe"] == .05
+
+
+def test_staged_margin_batches_restart_and_rolling_losses(store):
+    rotation.configure(store, "opposite", 1)
+    old = settle_result(store, "old", -1)
+    rotation.activate_staged(store, 2)
+    rotation.closed(store, old, -1, 3)
+    assert rotation.parameters(store)["margin_percent"] == 5
+    counter = 0
+
+    def close(pnl):
+        nonlocal counter
+        counter += 1
+        return settle_result(store, str(counter), pnl)
+
+    for target in (10, 15, 20, 20):
+        close(1)
+        close(-1)
+        previous = rotation.selection(store)
+        rotation.activate_staged(store, 4)
+        assert rotation.selection(store) == previous
+        trade = close(1)
+        rotation.closed(store, trade, 1, 5)
+        assert rotation.parameters(store)["margin_percent"] == target
+    for pnl in (-1, 0, -1):
+        close(pnl)
+    assert rotation.parameters(store)["margin_percent"] == 15
+    for pnl in (1, -1, -1):
+        close(pnl)
+    assert rotation.selection(store)["active"] == "opposite"  # Four losses in the last six.
+    close(-1)
+    assert rotation.selection(store)["active"] == "opposite"  # Three consecutive losses.
+    close(-1)
+    assert rotation.selection(store)["active"] == "current"
+    assert rotation.parameters(store)["margin_percent"] == 5
+    assert rotation.selection(store)["outcomes"] == []
+
+
+@pytest.mark.parametrize("stage,available,execution", [
+    (1, "500", "fill"), (4, "500", "fill"), (1, "20", "skip"),
+    (1, "500", "expire"), (2, "500", "partial"),
+])
+async def test_staged_entry_enforces_margin_and_full_quantity(
+    settings, store, filters, monkeypatch, stage, available, execution
+):
+    options_staged = {**options(), "simple_sizing_mode": "staged", "simple_position_margin_cap": .2,
+                      "risk_per_trade": .04, "max_open_risk": .05, "max_target_notional": 1.6,
+                      "max_gross_notional": 2., "max_net_beta": 2.}
+    engine, sim, adapter, _, now = await setup_engine(settings, store, filters, **options_staged)
+    try:
+        for i in range((stage-1)*3):
+            settle_result(store, f"w{i}", 1)
+        tf = rotation.timeframe(store, engine.s)
+        bar = 300000 if tf == "5m" else 900000
+        boundary = now // bar * bar
+        obs = early(1, open=99.8, close=100, fast=99.5, slow=98.5, timestamp_ms=boundary,
+                    entry_timeframe=tf, momentum_trend_started_ms=boundary-2*bar)
+        store.put("simple_pool", ["SOLUSDT"])
+        store.put("simple_selected", ["SOLUSDT"])
+        store.put("simple_minute:SOLUSDT", obs)
+        store.put("simple_candidate_ranking", {"asof_ms": boundary, "config_hash": engine.s.config_hash,
+                  "pool_hash": pool_hash(["SOLUSDT"]), "selected": ["SOLUSDT"],
+                  "entry_timeframe": tf, "streak_revision": rotation.parameters(store)["revision"]})
+        sim.available = available
+        sim.partial = execution == "partial"
+        original = adapter.request
+        sent = []
+        pending = {}
+
+        async def record(method, path, *args, **kwargs):
+            if method == "POST" and path.endswith("/order"):
+                order = args[0]
+                sent.append(order["timeInForce"])
+                if execution == "expire":
+                    pending.update(store.get("simple_pending"))
+                    return sim.order_result(order["newClientOrderId"], order["side"], Decimal(0),
+                                            Decimal(0), "EXPIRED")
+            return await original(method, path, *args, **kwargs)
+
+        monkeypatch.setattr(adapter, "request", record)
+        if execution == "partial":
+            with pytest.raises(SafeError):
+                await engine.enter("SOLUSDT", obs, now)
+            assert not engine.positions() and sim.quantity == 0
+            assert rotation.parameters(store)["revision"] == (stage - 1) * 3 + 1
+            return
+        await engine.enter("SOLUSDT", obs, now)
+        if execution == "expire":
+            assert sent == ["FOK"] and not engine.positions() and not store.get("simple_pending")
+            store.put("simple_pending", pending)
+            await engine.restore()
+            assert not store.get("simple_pending") and rotation.parameters(store)["revision"] == 0
+        elif execution == "skip":
+            assert not engine.positions() and not sent
+        else:
+            assert sent == ["FOK"]
+            position = engine.positions()["SOLUSDT"]
+            margin = Decimal(position["quantity"]) * Decimal(str(position["entry_price"])) / 2
+            assert Decimal("25") <= margin <= Decimal("100")
+            assert abs(float(margin) - 25 * stage) < .25
+            await engine.close("SOLUSDT", now, "completed")
+            assert sent == ["FOK", "IOC"]
+    finally:
+        await adapter.close()
+
+
+async def test_explicit_fok_rejection_returns_zero_without_retry(settings, filters):
+    import httpx
+    from test_execution import order
+    from test_simple_live import live_settings
+
+    from paperfrog.exchange.binance import BinanceAdapter
+
+    s = live_settings(settings, **{**options(), "simple_sizing_mode": "staged", "simple_position_margin_cap": .2})
+    calls = []
+
+    def reject(request):
+        calls.append((request.method, request.url.params["timeInForce"]))
+        return httpx.Response(400, json={"code": -5021})
+
+    adapter = BinanceAdapter(s, httpx.AsyncClient(transport=httpx.MockTransport(reject)))
+    adapter.filters = filters
+    adapter.entry_authorized = True
+    try:
+        fill = await adapter.submit(order())
+        assert calls == [("POST", "FOK")]
+        assert fill.quantity == 0 and fill.status == "REJECTED"
+    finally:
+        await adapter.close()

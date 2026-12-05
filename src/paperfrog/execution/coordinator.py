@@ -20,6 +20,7 @@ from paperfrog.domain.types import (
     UnknownOrder,
 )
 from paperfrog.risk.engine import Health, Proposal, RiskEngine
+from paperfrog.risk.sizing import require_staged_fill
 from paperfrog.storage.database import Store
 
 
@@ -137,6 +138,21 @@ class Coordinator:
                 self.store.audit("order_terminal", fill.model_dump(mode="json"), conn)
         return fill
 
+    def finish_unfilled_entry(self, trade_id: str, fill: Fill) -> None:
+        """Release only a terminal zero-fill staged attempt, preserving frequency limits."""
+        if (self.risk.s.simple_sizing_mode != "staged" or fill.quantity != 0
+                or fill.status not in {"CANCELED", "EXPIRED", "REJECTED", "EXPIRED_IN_MATCH"}
+                or fill.client_id != client_id(trade_id, fill.symbol)):
+            raise SafeError("confirmed terminal unfilled entry required")
+        with self.store.transaction() as conn:
+            conn.execute(text("UPDATE entries SET closed=1 WHERE id=:i"), {"i": trade_id})
+            pending = self.store.get("simple_pending", {}, conn)
+            if pending.get(fill.symbol, {}).get("id") == trade_id:
+                del pending[fill.symbol]
+                self.store.put("simple_pending", pending, conn)
+            self.store.audit("simple_entry_skipped",
+                             {"symbol": fill.symbol, "reason": "FOK order unfilled"}, conn)
+
     async def enter(
         self,
         proposal: Proposal,
@@ -245,6 +261,9 @@ class Coordinator:
                         journal = self.store.get("trade:" + proposal.trade_id)
                         journal["fills"] = [x.model_dump(mode="json") for x in filled]
                         self.store.put("trade:" + proposal.trade_id, journal)
+                        if self.risk.s.simple_sizing_mode == "staged" and not f.quantity:
+                            self.finish_unfilled_entry(proposal.trade_id, f)
+                            return []
                         if f.quantity:
                             trigger = self.filters[f.symbol].round_price(
                                 f.price * (1 - Decimal(str(stop_fraction)) * f.side)
@@ -269,6 +288,9 @@ class Coordinator:
                                 await self.broker.take_profit(f.symbol, f.side,
                                     roe_trigger(f.price, f.side, self.filters[f.symbol].tick, self.store.get("simple_pending", {}).get(f.symbol, {}), profit=True),
                                     client_id(proposal.trade_id, "take-0"))
+                        if f.quantity and self.risk.s.simple_sizing_mode == "staged":
+                            require_staged_fill(Decimal(str(proposal.equity)), f.quantity, f.price,
+                                                self.risk.s.exchange_leverage)
                         if f.quantity != order.quantity:
                             raise SafeError("partial pair; unwind confirmed fills")
                     if single_exchange:
@@ -363,7 +385,14 @@ class Coordinator:
                                 * initial.side
                                 - close_fill.fee
                             )
-                        self.risk.closed(proposal.trade_id, pnl, now)
+                        with self.store.transaction() as conn:
+                            self.risk.closed(proposal.trade_id, pnl, now, conn)
+                            if self.risk.s.simple_sizing_mode == "staged" and any(f.quantity for f in filled):
+                                from paperfrog.simple import rotation
+
+                                pending = self.store.get("simple_pending", {}, conn).get(proposal.symbol, {})
+                                if pending.get("id") == proposal.trade_id:
+                                    rotation.closed(self.store, pending, pnl, int(now.timestamp() * 1000), conn)
                         if single_exchange:
                             for f in filled:
                                 await self.broker.cancel_protection(f.symbol)

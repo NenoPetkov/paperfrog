@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from decimal import ROUND_CEILING, Decimal
 
-from paperfrog.domain.types import SafeError
+from paperfrog.domain.types import Filters, Quote, SafeError
 from paperfrog.settings import Settings
 
 MINIMUM_EQUITY_MARGIN = 0.10
@@ -66,3 +67,30 @@ def require_equity_margin_allocation(
     elif notional < bounds.minimum_notional - 1e-9:
         raise SafeError("equity margin allocation below 10% minimum")
     return bounds
+
+
+def staged_quantity(
+    equity: Decimal, stage: object, leverage: int, quote: Quote, limit: Decimal, filters: Filters
+) -> Decimal:
+    """Choose one exchange lot quantity for the requested stage using current quote bounds."""
+    if type(stage) is not int or stage not in range(1, 5) or equity <= 0 or leverage != 2:
+        raise SafeError("invalid staged margin allocation")
+    low = min(quote.bid, quote.mark, limit)
+    high = max(quote.ask, quote.mark, limit)
+    floor = equity * Decimal("0.05") * leverage
+    if stage == 1:
+        lots = (floor / (low * filters.step)).to_integral_value(rounding=ROUND_CEILING)
+        quantity = lots * filters.step
+    else:
+        quantity = filters.round_quantity(floor * stage / high)
+    if quantity * low < floor or quantity * high > floor * 4:
+        raise SafeError("exchange lot cannot satisfy the 5% to 20% margin bounds")
+    if stage < 4 and quantity * high >= floor * (stage + 1):
+        raise SafeError("exchange lot too coarse for margin stage")
+    return quantity
+
+
+def require_staged_fill(equity: Decimal, quantity: Decimal, price: Decimal, leverage: int) -> None:
+    margin = quantity * price / leverage
+    if not equity * Decimal("0.05") <= margin <= equity * Decimal("0.20"):
+        raise SafeError("executed margin outside the 5% to 20% bounds")

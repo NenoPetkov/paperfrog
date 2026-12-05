@@ -20,11 +20,13 @@ class PaperBroker:
         slippage_bps: float = 2,
         latency_ms: int = 0,
         rejection_rate: float = 0,
+        full_entry_only: bool = False,
     ):
         self.store, self.filters = store, filters
         self.rng = random.Random(seed)
         self.fee, self.slippage_bps, self.latency_ms = fee, slippage_bps, latency_ms
         self.rejection_rate = rejection_rate
+        self.full_entry_only = full_entry_only
         self.quotes: dict[str, Quote] = {}
         self.connected = True
         self.clock_ms = 0
@@ -120,6 +122,8 @@ class PaperBroker:
                 price <= order.limit_price if order.side > 0 else price >= order.limit_price
             )
             if not executable or (not hosted and self.rng.random() < self.rejection_rate):
+                quantity = Decimal(0)
+            if self.full_entry_only and not order.reduce_only and quantity != requested:
                 quantity = Decimal(0)
             fee = quantity * price * self.fee
             fill = Fill(

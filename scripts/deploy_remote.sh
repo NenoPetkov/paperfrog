@@ -5,7 +5,7 @@ export PATH=/usr/local/bin:/usr/bin:/bin
 root=/var/www/paperfrog
 expected=${1:?Expected commit is required}
 policy=${2:-preserve}
-[[ $policy == preserve || $policy == strict-auto || $policy == momentum || $policy == fixed-roe || $policy == momentum-filter ]] || exit 2
+[[ $policy == preserve || $policy == strict-auto || $policy == momentum || $policy == fixed-roe || $policy == momentum-filter || $policy == staged-margin ]] || exit 2
 if [[ $policy == momentum ]]; then
   profile=${3:?Momentum profile is required}
   hold=${4:?Holding hours are required}
@@ -94,6 +94,8 @@ fi
 .venv/bin/python scripts/server_ops.py compare "$context"
 if [[ $policy == strict-auto ]]; then
   .venv/bin/python scripts/server_ops.py strategy-strict
+elif [[ $policy == staged-margin ]]; then
+  .venv/bin/python scripts/server_ops.py activate-staged-margin "$context" --confirm 'SET LIVE STAGED MARGIN'
 elif [[ $policy == fixed-roe ]]; then
   .venv/bin/python scripts/server_ops.py activate-fixed-roe "$context" --confirm 'SET LIVE FIXED ROE'
 elif [[ $policy == momentum-filter ]]; then

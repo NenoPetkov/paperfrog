@@ -162,11 +162,13 @@ class RiskEngine:
         scale = activity.SIZE_SCALE if p.activity_probe else 1.0
         if p.target > p.equity * self.s.max_target_notional * scale + 1e-9 or p.gross < p.target:
             raise SafeError("target cap exceeded")
-        if self.s.simple_sizing_mode in {"margin", "equity_range"} and (
+        if self.s.simple_sizing_mode in {"margin", "equity_range", "staged"} and (
             p.target
             > p.equity * self.s.simple_position_margin_cap * self.s.exchange_leverage * scale + 1e-9
         ):
             raise SafeError("position margin cap exceeded")
+        if self.s.simple_sizing_mode == "staged" and p.target < p.equity * 0.05 * self.s.exchange_leverage:
+            raise SafeError("staged margin below 5% minimum")
         if abs(p.net_beta) > self.s.max_net_beta or (
             self.s.simple_sizing_mode != "equity_range"
             and not 0 <= p.participation <= self.s.max_participation
@@ -219,7 +221,7 @@ class RiskEngine:
                 raise SafeError("open risk cap")
             if active[2] + p.gross > p.equity * self.s.max_gross_notional + 1e-9:
                 raise SafeError("gross exposure cap")
-            if self.s.simple_sizing_mode in {"margin", "equity_range"} and (
+            if self.s.simple_sizing_mode in {"margin", "equity_range", "staged"} and (
                 active[2] + p.gross
                 > p.equity * self.s.simple_total_margin_cap * self.s.exchange_leverage + 1e-9
             ):

@@ -99,6 +99,13 @@ class BinanceAdapter:
                     # Only retry reads. A mutation is never replayed after a clock error.
                     await self.sync_time()
                     continue
+                if (code == -5021 and response.status_code == 400 and method == "POST"
+                        and path == "/fapi/v1/order" and values.get("timeInForce") == "FOK"):
+                    # Binance explicitly rejected this FOK. No quantity traded or order ID exists.
+                    client_id = values["newClientOrderId"]
+                    return {"symbol": values["symbol"], "side": values["side"],
+                            "clientOrderId": client_id, "orderId": "fok-rejected-" + client_id,
+                            "executedQty": "0", "avgPrice": "0", "status": "REJECTED"}
                 if code == -2013:
                     raise OrderNotFound("order not found; absence does not authorize resubmission")
                 raise SafeError(
@@ -152,7 +159,7 @@ class BinanceAdapter:
                 "side": "BUY" if order.side > 0 else "SELL",
                 "positionSide": "BOTH",
                 "type": "LIMIT",
-                "timeInForce": "IOC",
+                "timeInForce": "FOK" if self.s.simple_sizing_mode == "staged" and not order.reduce_only else "IOC",
                 "quantity": str(order.quantity),
                 "price": str(order.limit_price),
                 "reduceOnly": str(order.reduce_only).lower(),

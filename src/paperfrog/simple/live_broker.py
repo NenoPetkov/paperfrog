@@ -9,7 +9,7 @@ from paperfrog.domain.types import EntryVeto, Fill, Order, OrderNotFound, Quote,
 from paperfrog.exchange.binance import BinanceAdapter
 from paperfrog.reporting.readiness import credential_binding
 from paperfrog.risk import activity
-from paperfrog.risk.sizing import require_equity_margin_allocation
+from paperfrog.risk.sizing import require_equity_margin_allocation, staged_quantity
 from paperfrog.settings import Settings
 from paperfrog.storage.database import Store
 
@@ -120,7 +120,7 @@ class LiveBroker:
             # without turning it into an order that needs exchange reconciliation.
             if order.quantity * order.limit_price / 2 > self.available:
                 raise EntryVeto("available margin insufficient")
-            if self.s.simple_sizing_mode in {"margin", "equity_range"}:
+            if self.s.simple_sizing_mode in {"margin", "equity_range", "staged"}:
                 notional = order.quantity * order.limit_price
                 equity = self.equity()
                 if notional > equity * Decimal(str(self.s.simple_position_margin_cap * 2)):
@@ -193,6 +193,23 @@ class LiveBroker:
             )
             if learned_veto:
                 raise EntryVeto(learned_veto)
+            if self.s.simple_sizing_mode == "staged":
+                quote = await self.refresh_quote(order.symbol)
+                if (not 0 <= self.now_ms() - quote.timestamp_ms <= self.s.market_stale_seconds * 1000
+                        or float((quote.ask - quote.bid) / quote.mid) > self.s.max_spread):
+                    raise EntryVeto("fresh tradable quote required for staged entry")
+                try:
+                    wanted = staged_quantity(self.equity(), rotation.selection(self.store).get("margin_stage"),
+                                             self.s.exchange_leverage, quote, order.limit_price,
+                                             self.exchange.filters[order.symbol])
+                except SafeError as exc:
+                    raise EntryVeto(str(exc)) from None
+                visible = quote.ask_size if order.side > 0 else quote.bid_size
+                upper = max(quote.ask, quote.mark, order.limit_price) * order.quantity
+                if (order.quantity != wanted or order.quantity > visible * Decimal(str(self.s.max_participation))
+                        or upper * (Decimal("0.5") + Decimal(str(self.s.fee_rate))) > self.available
+                        or occupied + upper > self.equity() * Decimal(str(self.s.simple_total_margin_cap * 2))):
+                    raise EntryVeto("fresh quote or available margin no longer supports the margin stage")
             require_strategy_order(self.store, order, self.now_ms(), self.quotes.get(order.symbol))
             self.exchange.entry_authorized = True
         return await self.exchange.submit(order)

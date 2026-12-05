@@ -1,5 +1,24 @@
 # paperfrog
 
+## Staged position margin
+
+For fixed-return momentum, `SIMPLE_SIZING_MODE=staged` and
+`SIMPLE_POSITION_MARGIN_CAP=0.20` select targets of 5%, 10%, 15% and 20%
+of current account equity as entry margin. The first new position starts at
+5%. After each separate batch of three completed positions in the active
+strategy, two or three net wins raise the target one step. Zero or one net
+win lowers it one step. A flat result counts toward the three and six
+position windows. Five or more net losses in the latest six switch direction,
+clear both windows and restart at 5%. An existing position keeps its original
+exits. Its result belongs to the strategy epoch in which it was opened.
+
+Targets use exchange lot rounding. Entry sizing and dispatch enforce the
+5% floor and 20% ceiling. If liquidity, free margin or the existing risk
+limits cannot support the stage, the bot skips the entry. A staged exchange
+entry uses fill-or-kill. A confirmed fill outside the margin bounds goes
+through the existing protective unwind. The three-loss account cooldown
+continues to apply independently of strategy rotation.
+
 ## Consecutive-result controller (local activation)
 
 `python scripts/server_ops.py activate-streak <previous-context.json>` enables the

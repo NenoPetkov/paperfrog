@@ -37,6 +37,7 @@ def parameters(store: Store) -> dict[str, Any]:
         "entry_threshold_scale": 0.525 if wins >= 2 else 0.7 if wins == 1 else 1.0,
         "stop_roe": 0.03 if losses >= 2 else 0.04 if losses == 1 else 0.05,
         "revision": state.get("streak_revision", 0),
+        **({"margin_percent": state["margin_stage"] * 5} if "margin_stage" in state else {}),
     }
 
 
@@ -57,6 +58,22 @@ def activate_streak(store: Store, now_ms: int) -> None:
         store.put("simple_selected", [], conn)
         store.put("simple_candidate_ranking", {}, conn)
         store.audit("simple_streak_activated", {"epoch": state["epoch"]}, conn)
+
+
+def activate_staged(store: Store, now_ms: int) -> None:
+    """Start a new sizing sample while retaining the previously selected direction."""
+    initialize(store, "current", now_ms)
+    with store.transaction() as conn:
+        state = selection(store, conn)
+        if "margin_stage" in state:
+            return
+        switch(store, state, state["active"], now_ms, "staged margin policy activated", conn)
+        state.update(streak_policy=1, auto=False, win_streak=0, streak_revision=0,
+                     margin_stage=1, batch_count=0)
+        store.put(KEY, state, conn)
+        store.put("simple_learning", {}, conn)
+        store.put("simple_selected", [], conn)
+        store.put("simple_candidate_ranking", {}, conn)
 
 
 def execution_side(side: int, state: dict[str, Any]) -> int:
@@ -109,7 +126,12 @@ def initialize(store: Store, base_strategy: str, now_ms: int) -> None:
             if (previous.get("streak_policy") != 1 or previous.get("auto") is not False
                     or any(type(previous.get(k)) is not int or previous[k] < 0
                            for k in ("win_streak", "loss_streak", "streak_revision"))
-                    or previous["loss_streak"] >= 3
+                    or ("margin_stage" not in previous and previous["loss_streak"] >= 3)
+                    or ("margin_stage" in previous and (
+                        type(previous["margin_stage"]) is not int or previous["margin_stage"] not in range(1, 5)
+                        or type(previous.get("batch_count")) is not int or previous["batch_count"] not in range(3)
+                        or previous["loss_streak"] > 5
+                    ))
                     or (previous["win_streak"] and previous["loss_streak"])):
                 raise SafeError("invalid saved consecutive-result policy; local review required")
         if (
@@ -175,14 +197,27 @@ def closed(
         return
     if not math.isfinite(pnl):
         raise SafeError("finite net result required for strategy rotation")
-    state["outcomes"] = [*state["outcomes"], {"id": trade["id"], "pnl": pnl}][-8:]
+    staged = "margin_stage" in state
+    window = 6 if staged else 8
+    state["outcomes"] = [*state["outcomes"], {"id": trade["id"], "pnl": pnl}][-window:]
     state["loss_streak"] = state.get("loss_streak", 0) + 1 if pnl < -1e-8 else 0
     if state.get("streak_policy") == 1:
         state["win_streak"] = state.get("win_streak", 0) + 1 if pnl > 1e-8 else 0
         state["streak_revision"] = state.get("streak_revision", 0) + 1
-        if state["loss_streak"] >= 3:
+        if staged:
+            state["batch_count"] = (state["batch_count"] + 1) % 3
+            if state["batch_count"] == 0:
+                wins = sum(o["pnl"] > 1e-8 for o in state["outcomes"][-3:])
+                state["margin_stage"] = min(4, max(1, state["margin_stage"] + (1 if wins >= 2 else -1)))
+            rotate = len(state["outcomes"]) == 6 and sum(o["pnl"] < -1e-8 for o in state["outcomes"]) >= 5
+        else:
+            rotate = state["loss_streak"] >= 3
+        if rotate:
             target = "opposite" if state["active"] == "current" else "current"
-            switch(store, state, target, now_ms, "3 consecutive net losses", conn)
+            reason = "5 net losses in the last 6 positions" if staged else "3 consecutive net losses"
+            switch(store, state, target, now_ms, reason, conn)
+            if staged:
+                state.update(margin_stage=1, batch_count=0)
             state["win_streak"] = 0
     store.put(
         RESULT_PREFIX + trade["id"],
@@ -225,11 +260,16 @@ def describe(store: Store, timezone: str) -> str:
     outcomes = state["outcomes"]
     if streak_enabled(store):
         p = parameters(store)
+        rotation_rule = (
+            f"Margin target {p['margin_percent']}%. 2 wins per 3 closes raise one stage. "
+            "5 losses in the last 6 switch direction and reset margin to 5%."
+            if "margin_stage" in state else "3 net losses → switch CURRENT ↔ OPPOSITE; 3 wins → 5m."
+        )
         return (f"Strategy: {state['active'].upper()} · STREAK\n"
                 f"Wins: {p['wins']} · Losses: {p['losses']} · Candles: {p['timeframe']}\n"
                 f"Trend/flow thresholds: {p['entry_threshold_scale']:.1%} of baseline.\n"
                 f"New entries: TP +{p['profit_roe']:.0%} / SL -{p['stop_roe']:.0%} gross ROE.\n"
-                "3 net losses → switch CURRENT ↔ OPPOSITE; 3 wins → 5m.\n"
+                f"{rotation_rule}\n"
                 "Existing brackets and account risk limits remain active.")
     lines = [
         f"Strategy: {'per trade current/opposite' if state['auto'] else state['active']} · {'AUTO' if state['auto'] else 'MANUAL'}",
