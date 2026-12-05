@@ -3,16 +3,16 @@ from __future__ import annotations
 import asyncio
 import time
 from decimal import Decimal, InvalidOperation
-from typing import Any
+from typing import Any, Literal
 
 from paperfrog.domain.types import (
     EntryVeto,
-    ExchangeReadUnavailable,
     Fill,
     Order,
     OrderNotFound,
     Quote,
     SafeError,
+    UnknownOrder,
 )
 from paperfrog.exchange.binance import BinanceAdapter
 from paperfrog.reporting.readiness import credential_binding
@@ -228,7 +228,7 @@ class LiveBroker:
                     await self.check_entry(order)
             except TimeoutError:
                 raise EntryVeto("entry validation timed out before submission") from None
-            except ExchangeReadUnavailable as exc:
+            except SafeError as exc:
                 # Validation only performs reads. An entry has not reached Binance here.
                 raise EntryVeto(str(exc)) from None
             self.exchange.entry_authorized = True
@@ -269,8 +269,11 @@ class LiveBroker:
         stop: dict[str, Any] = next(
             (v for v in self.store.get(mapping, {}).values() if v["key"] == key), {}
         )
-        params = {"algoId": stop["algo_id"]} if stop.get("algo_id") else {"clientAlgoId": key}
         for attempt in range(3):
+            # The exchange's numeric-ID and client-ID lookup paths may become
+            # visible at different times for a newly created conditional order.
+            params = ({"algoId": stop["algo_id"]} if stop.get("algo_id") and attempt != 1
+                      else {"clientAlgoId": key})
             try:
                 return dict(
                     await self.exchange.request("GET", "/fapi/v1/algoOrder", params, signed=True)
@@ -297,6 +300,7 @@ class LiveBroker:
     def validate_stop(self, result: dict[str, Any], symbol: str, stop: dict[str, Any], *, order_type: str = "STOP_MARKET") -> None:
         if not (
             result.get("clientAlgoId") == stop["key"]
+            and (not stop.get("algo_id") or str(result.get("algoId")) == stop["algo_id"])
             and result.get("symbol") == symbol
             and result.get("side") == ("SELL" if stop["side"] > 0 else "BUY")
             and result.get("positionSide") == "BOTH"
@@ -306,6 +310,34 @@ class LiveBroker:
             and Decimal(str(result.get("triggerPrice", "0"))) == Decimal(stop["trigger"])
         ):
             raise SafeError("exchange protective order does not match journal")
+
+    async def create_protection(
+        self, symbol: str, side: int, trigger: Decimal, key: str, *, mapping: str
+    ) -> None:
+        orders = self.store.get(mapping, {})
+        record = {"key": key, "side": side, "trigger": str(trigger), "state": "INTENDED"}
+        orders[symbol] = record
+        self.store.put(mapping, orders)
+        kind: Literal["STOP_MARKET", "TAKE_PROFIT_MARKET"] = "STOP_MARKET" if mapping == "live_stops" else "TAKE_PROFIT_MARKET"
+        try:
+            created = await self.exchange.create_stop(symbol, side, trigger, key, order_type=kind)
+        except UnknownOrder:
+            # The acknowledgement was lost. Confirm the already journaled client ID
+            # with a signed read inside the existing protection deadline.
+            pass
+        else:
+            self.validate_stop(created, symbol, record, order_type=kind)
+            if created.get("algoId"):
+                record["algo_id"] = str(created["algoId"])
+                self.store.put(mapping, orders)
+        result = await self.query_stop(key) if mapping == "live_stops" else await self.query_stop(key, mapping=mapping)
+        self.validate_stop(result, symbol, record, order_type=kind)
+        if result.get("algoStatus") != "NEW":
+            raise SafeError("protective order activation unconfirmed")
+        if result.get("algoId"):
+            record["algo_id"] = str(result["algoId"])
+        record["state"] = "CONFIRMED"
+        self.store.put(mapping, orders)
 
     async def protect(self, symbol: str, side: int, trigger: Decimal, key: str) -> None:
         stops = self.store.get("live_stops", {})
@@ -323,19 +355,7 @@ class LiveBroker:
             # Retain the hosted initial stop throughout the trade. Tighter ATR exits are
             # monitored by Engine; no cancel/recreate window can leave the position naked.
             return
-        stops[symbol] = {"key": key, "side": side, "trigger": str(trigger), "state": "INTENDED"}
-        self.store.put("live_stops", stops)
-        created = await self.exchange.create_stop(symbol, side, trigger, key)
-        self.validate_stop(created, symbol, stops[symbol])
-        if created.get("algoId"):
-            stops[symbol]["algo_id"] = str(created["algoId"])
-            self.store.put("live_stops", stops)
-        result = await self.query_stop(key)
-        self.validate_stop(result, symbol, stops[symbol])
-        if result.get("algoStatus") != "NEW":
-            raise SafeError("protective order activation unconfirmed")
-        stops[symbol]["state"] = "CONFIRMED"
-        self.store.put("live_stops", stops)
+        await self.create_protection(symbol, side, trigger, key, mapping="live_stops")
 
     async def stop_fill(self, symbol: str) -> Fill | None:
         if symbol not in self.store.get("simple_positions", {}):
@@ -350,14 +370,8 @@ class LiveBroker:
                 raise SafeError("take-profit identity changed")
             result = await self.query_stop(key, mapping="live_takes")
         else:
-            takes[symbol] = {"key": key, "side": side, "trigger": str(trigger), "state": "INTENDED"}
-            self.store.put("live_takes", takes)
-            result = await self.exchange.create_stop(symbol, side, trigger, key, order_type="TAKE_PROFIT_MARKET")
-            self.validate_stop(result, symbol, takes[symbol], order_type="TAKE_PROFIT_MARKET")
-            if result.get("algoId"):
-                takes[symbol]["algo_id"] = str(result["algoId"])
-                self.store.put("live_takes", takes)
-            result = await self.query_stop(key, mapping="live_takes")
+            await self.create_protection(symbol, side, trigger, key, mapping="live_takes")
+            return
         self.validate_stop(result, symbol, takes[symbol], order_type="TAKE_PROFIT_MARKET")
         if result.get("algoStatus") != "NEW":
             raise SafeError("hosted take-profit is not active; reconcile execution")

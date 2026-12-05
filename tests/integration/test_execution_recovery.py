@@ -91,7 +91,7 @@ async def test_resolved_unknown_close_recovers_and_runtime_resumes_without_opera
         await adapter.close()
 
 
-async def test_unknown_result_keeps_gate_closed_until_original_order_resolves(settings, store, filters):
+async def test_unknown_result_keeps_gate_closed_until_original_order_resolves(settings, store, filters, monkeypatch):
     engine, sim, adapter, obs, now = await setup_engine(settings, store, filters)
     try:
         await engine.enter("SOLUSDT", obs, now)
@@ -107,7 +107,10 @@ async def test_unknown_result_keeps_gate_closed_until_original_order_resolves(se
         calls = list(sim.calls)
         assert await engine.recover_execution() is False
         assert sim.calls == calls  # Backoff avoids hammering the exchange.
-        store.put("simple_execution_recovery_retry_ms", 0)
+        import time
+
+        after_backoff = time.time() + 15
+        monkeypatch.setattr(time, "time", lambda: after_backoff)
         assert await engine.recover_execution() is True
         assert store.get("state") == State.DEGRADED
         assert not store.get("simple_closing") and not store.unresolved_orders()
@@ -377,5 +380,138 @@ async def test_transient_read_retry_never_replays_a_mutation(filters):
         with pytest.raises(UnknownOrder):
             await adapter.submit(order())
         assert requests == ["GET", "GET", "POST"]
+    finally:
+        await adapter.close()
+
+
+async def test_original_order_backoff_is_shared_across_calls_and_restarts(
+    settings, store, filters, monkeypatch
+):
+    import time
+    from unittest.mock import AsyncMock
+
+    from paperfrog.execution.coordinator import Coordinator
+
+    engine, sim, adapter, obs, now = await setup_engine(settings, store, filters)
+    try:
+        await engine.enter("SOLUSDT", obs, now)
+        sim.unknown_order = True
+        with pytest.raises(UnknownOrder):
+            await engine.close("SOLUSDT", now, "test close")
+        ms = time.time()
+        monkeypatch.setattr(time, "time", lambda: ms)
+        original = engine.broker.query
+        lookup = AsyncMock(side_effect=OrderNotFound("original order not visible"))
+        monkeypatch.setattr(engine.broker, "query", lookup)
+        intent = engine.positions()["SOLUSDT"]
+        from paperfrog.domain.types import Order
+
+        close = Order.model_validate(store.get("simple_closing")["SOLUSDT"]["order"])
+        restarted = Coordinator(engine.broker, store, engine.risk, filters)
+        for seconds in (0, 5, 10, 20, 40, 80, 160, 300, 300):
+            ms += seconds
+            before = lookup.await_count
+            for coordinator in (restarted, engine.coordinator, restarted):
+                with pytest.raises(SafeError):
+                    await coordinator.submit_once(close)
+            assert lookup.await_count == before + 1
+        assert sum(r["kind"] == "unknown_order" for r in store.rows("audit")) == 1
+        assert store.unresolved_orders() and not store.get("reconciled")
+        monkeypatch.setattr(engine.broker, "query", original)
+        ms += 300
+        await engine.recover_closings()
+        assert not store.unresolved_orders() and not engine.positions()
+        assert store.get("order_lookup:" + close.client_id) is None
+        assert [r["trade_id"] for r in store.get("simple_closed")] == [intent["id"]]
+        assert sim.calls.count(("POST", "/fapi/v1/order")) == 2
+    finally:
+        await adapter.close()
+
+
+async def test_lost_conditional_ack_verifies_original_stop_and_take(settings, store, filters, monkeypatch):
+    from test_fixed_roe import opened
+
+    original = BinanceAdapter.create_stop
+
+    async def lost_ack(exchange, *args, **kwargs):
+        await original(exchange, *args, **kwargs)
+        raise UnknownOrder("exchange mutation result unknown; reconcile")
+
+    monkeypatch.setattr(BinanceAdapter, "create_stop", lost_ack)
+    engine, sim, adapter, _, _ = await opened(settings, store, filters)
+    try:
+        assert engine.positions() and sim.quantity
+        assert sim.calls.count(("POST", "/fapi/v1/order")) == 1
+        assert sim.calls.count(("POST", "/fapi/v1/algoOrder")) == 2
+        for key in ("live_stops", "live_takes"):
+            saved = store.get(key)["SOLUSDT"]
+            assert saved["state"] == "CONFIRMED" and saved["algo_id"]
+    finally:
+        await adapter.close()
+
+
+async def test_restart_after_confirmed_local_veto_releases_only_that_reservation(
+    settings, store, filters, monkeypatch
+):
+    from unittest.mock import AsyncMock
+
+    from paperfrog.simple.engine import Engine
+
+    engine, sim, adapter, obs, now = await setup_engine(settings, store, filters)
+    monkeypatch.setattr(engine.broker, "check_entry", AsyncMock(side_effect=SafeError("entry gate closed")))
+
+    def interrupted(*args):
+        raise RuntimeError("interrupted before reservation cleanup")
+
+    monkeypatch.setattr(engine.coordinator, "release_local_veto", interrupted)
+    try:
+        with pytest.raises(RuntimeError):
+            await engine.enter("SOLUSDT", obs, now)
+        assert store.get("simple_pending") and store.rows("entries") and not sim.orders
+        before = store.get("anchors")
+        restored = Engine(engine.s, store, filters, broker=engine.broker)
+        await restored.restore()
+        assert not store.get("simple_pending") and not store.rows("entries") and not sim.orders
+        assert store.get("reconciled") and store.get("anchors") == before
+    finally:
+        await adapter.close()
+
+
+async def test_one_stale_mark_is_refetched_without_degrading_healthy_monitor(settings, store, filters, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from paperfrog.simple.data import quote_snapshot
+
+    engine, sim, adapter, obs, _ = await setup_engine(settings, store, filters)
+    service = SimpleService(engine.s)
+    await service.exchange.close()
+    service.store.engine.dispose()
+    service.store, service.engine, service.exchange = store, engine, adapter
+    obs["flow"] = 0
+    service.rows, service.selected, service.crisis = {"SOLUSDT": obs}, ["SOLUSDT"], False
+    original = adapter.request
+    marks = 0
+
+    async def request(method, path, *args, **kwargs):
+        nonlocal marks
+        result = await original(method, path, *args, **kwargs)
+        if path.endswith("/premiumIndex"):
+            marks += 1
+            if marks == 1:
+                result["time"] -= 120_000
+        return result
+
+    async def one(symbol):
+        q = await quote_snapshot(adapter, symbol)
+        service.stop.set()
+        return q
+
+    monkeypatch.setattr(adapter, "request", request)
+    monkeypatch.setattr(service, "fetch_quote", one)
+    monkeypatch.setattr("paperfrog.simple.service.asyncio.sleep", AsyncMock())
+    try:
+        await service.monitor()
+        assert marks == 2 and store.get("state") == State.RUNNING and not sim.orders
+        assert not any(r["kind"] == "simple_monitor_degraded" for r in store.rows("audit"))
     finally:
         await adapter.close()

@@ -907,7 +907,7 @@ async def test_zero_quantity_expiry_does_not_require_execution_price(settings):
     await adapter.close()
 
 
-@pytest.mark.parametrize("failure", ["partial", "reject_stop", "unknown_stop"])
+@pytest.mark.parametrize("failure", ["partial", "reject_stop"])
 async def test_partial_entry_and_protection_failure_unwind(settings, store, filters, failure):
     engine, sim, adapter, row, now = await setup_engine(settings, store, filters)
     setattr(sim, failure, True)

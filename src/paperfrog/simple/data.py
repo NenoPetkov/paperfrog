@@ -21,26 +21,31 @@ from .strategy import BAR_MS, indicators, require_execution
 
 async def quote_snapshot(adapter: BinanceAdapter, symbol: str) -> Quote:
     """Read current book and mark together, with the existing market-age limit."""
-    book, premium = await asyncio.gather(
-        adapter.request("GET", "/fapi/v1/ticker/bookTicker", {"symbol": symbol}),
-        adapter.request("GET", "/fapi/v1/premiumIndex", {"symbol": symbol}),
-    )
-    now_ms = int(time.time() * 1000) + adapter.offset_ms
     maximum_age_ms = adapter.s.market_stale_seconds * 1000
-    if not 0 <= now_ms - int(premium["time"]) <= maximum_age_ms:
-        raise ExchangeReadUnavailable("stale futures mark data")
-    quote = Quote(
+    for attempt in range(2):
+        book, premium = await asyncio.gather(
+            adapter.request("GET", "/fapi/v1/ticker/bookTicker", {"symbol": symbol}),
+            adapter.request("GET", "/fapi/v1/premiumIndex", {"symbol": symbol}),
+        )
+        now_ms = int(time.time() * 1000) + adapter.offset_ms
+        book_ms, mark_ms = int(book["time"]), int(premium["time"])
+        mark_fresh = 0 <= now_ms - mark_ms <= maximum_age_ms
+        if mark_fresh and 0 <= now_ms - book_ms <= maximum_age_ms:
+            break
+        if attempt:
+            raise ExchangeReadUnavailable(
+                "simple quote stale or future dated" if mark_fresh else "stale futures mark data"
+            )
+        await asyncio.sleep(0.25)
+    return Quote(
         symbol,
         Decimal(book["bidPrice"]),
         Decimal(book["askPrice"]),
         Decimal(book["bidQty"]),
         Decimal(book["askQty"]),
         Decimal(premium["markPrice"]),
-        int(book["time"]),
+        min(book_ms, mark_ms),
     )
-    if not 0 <= now_ms - quote.timestamp_ms <= maximum_age_ms:
-        raise ExchangeReadUnavailable("simple quote stale or future dated")
-    return quote
 
 
 def normalize(rows: list[list[Any]], end_ms: int, interval_ms: int = BAR_MS) -> pd.DataFrame:

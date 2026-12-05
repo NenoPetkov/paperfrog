@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import time
 from datetime import datetime
 from decimal import Decimal
 
@@ -34,6 +35,7 @@ class Coordinator:
         self._mutex = asyncio.Lock()
 
     async def submit_once(self, order: Order) -> Fill:
+        lookup_key = "order_lookup:" + order.client_id
         with self.store.transaction() as conn:
             row = (
                 conn.execute(text("SELECT * FROM orders WHERE id=:i"), {"i": order.client_id})
@@ -45,6 +47,14 @@ class Coordinator:
                     raise SafeError("client ID collision with different intent")
                 if row["result"]:
                     return Fill.model_validate_json(row["result"])
+                # Every recovery path shares this persisted lookup schedule, including
+                # close recovery, restart and reconciliation. Never repeat the POST.
+                now = time.time()
+                retry = self.store.get(lookup_key, {}, conn)
+                if now < retry.get("after", 0):
+                    raise UnknownOrder("original order confirmation pending; lookup scheduled")
+                delay = min(300, max(5, retry.get("delay", 0) * 2))
+                self.store.put(lookup_key, {"delay": delay, "after": now + delay}, conn)
                 query_only = True
             else:
                 if not order.reduce_only and (
@@ -71,6 +81,11 @@ class Coordinator:
                 if query_only
                 else await self.broker.submit(order)
             )
+            if (fill.client_id != order.client_id or fill.symbol != order.symbol or fill.side != order.side
+                    or fill.quantity > order.quantity):
+                raise UnknownOrder("exchange fill does not match the original order")
+            if fill.status not in {"FILLED", "CANCELED", "EXPIRED", "REJECTED", "EXPIRED_IN_MATCH"}:
+                raise UnknownOrder("order not terminal; reconcile before continuing")
         except EntryVeto as failure:
             # This exception is reserved for a confirmed local veto BEFORE the
             # broker calls the order endpoint. It must never represent API errors.
@@ -109,22 +124,22 @@ class Coordinator:
             raise
         except SafeError as failure:
             with self.store.transaction() as conn:
-                conn.execute(
-                    text("UPDATE orders SET state=:s WHERE id=:i"),
-                    {"s": "UNKNOWN", "i": order.client_id},
-                )
-                self.store.transition(State.ERROR_SAFE, str(failure), conn)
-                self.store.put("reconciled", False, conn)
-                self.store.audit("unknown_order", {"client_id": order.client_id}, conn)
+                changed = conn.execute(
+                    text("UPDATE orders SET state='UNKNOWN' WHERE id=:i AND result IS NULL AND state!='UNKNOWN'"),
+                    {"i": order.client_id},
+                ).rowcount
+                if changed:
+                    self.store.transition(State.ERROR_SAFE, str(failure), conn)
+                    self.store.put("reconciled", False, conn)
+                    self.store.audit("unknown_order", {"client_id": order.client_id}, conn)
             raise
-        if fill.status not in {"FILLED", "CANCELED", "EXPIRED", "REJECTED", "EXPIRED_IN_MATCH"}:
-            self.store.transition(State.ERROR_SAFE, "order not terminal; reconciliation required")
-            raise UnknownOrder("order not terminal; reconcile before continuing")
         with self.store.transaction() as conn:
             conn.execute(
                 text("UPDATE orders SET result=:r,state=:s WHERE id=:i"),
                 {"r": fill.model_dump_json(), "s": fill.status, "i": order.client_id},
             )
+            if query_only:
+                conn.execute(text("DELETE FROM kv WHERE key=:key"), {"key": lookup_key})
             inserted = conn.execute(
                 text("INSERT OR IGNORE INTO fills VALUES (:i,:p)"),
                 {"i": fill.symbol + ":" + fill.exchange_id, "p": fill.model_dump_json()},
@@ -137,6 +152,29 @@ class Coordinator:
                 self.store.put("expected_positions", positions, conn)
                 self.store.audit("order_terminal", fill.model_dump(mode="json"), conn)
         return fill
+
+    def release_local_veto(self, trade_id: str, order: Order) -> None:
+        """Release a single reservation only with durable proof the order was never sent."""
+        with self.store.transaction() as conn:
+            row = conn.execute(text("SELECT intent,result,state FROM orders WHERE id=:i"),
+                               {"i": order.client_id}).first()
+            journal = self.store.get("trade:" + trade_id, {}, conn)
+            fill = Fill.model_validate_json(row.result) if row and row.result else None
+            if (not row or row.state != "REJECTED" or fill is None
+                    or fill.exchange_id != "local-veto-" + order.client_id or fill.quantity != 0
+                    or fill.client_id != order.client_id or fill.side != order.side or fill.symbol != order.symbol
+                    or fill.status != "REJECTED" or order.reduce_only
+                    or order.client_id != client_id(trade_id, order.symbol)
+                    or Order.model_validate_json(row.intent) != order
+                    or journal.get("orders") != [order.model_dump(mode="json")] or journal.get("fills") != []):
+                raise SafeError("local veto journal is incomplete")
+            conn.execute(text("DELETE FROM entries WHERE id=:i AND closed=0"), {"i": trade_id})
+            journal["entry_vetoed_before_submission"] = True
+            self.store.put("trade:" + trade_id, journal, conn)
+            pending = self.store.get("simple_pending", {}, conn)
+            if pending.get(order.symbol, {}).get("id") == trade_id:
+                del pending[order.symbol]
+                self.store.put("simple_pending", pending, conn)
 
     def finish_unfilled_entry(self, trade_id: str, fill: Fill) -> None:
         """Release only a terminal zero-fill staged attempt, preserving frequency limits."""
@@ -313,32 +351,13 @@ class Coordinator:
                 return filled
             except (SafeError, TimeoutError) as failure:
                 if isinstance(failure, EntryVeto) and single_exchange and not filled:
-                    # No request/fill occurred. Release only this reservation;
-                    # retain the rejection journal and every existing risk lock,
-                    # loss counter, equity anchor and completed entry count.
-                    with self.store.transaction() as conn:
-                        veto_row = conn.execute(
-                            text("SELECT state,result FROM orders WHERE id=:i"),
-                            {"i": orders[0].client_id},
-                        ).first()
-                        if (
-                            veto_row is None
-                            or veto_row.state != "REJECTED"
-                            or not veto_row.result
-                            or Fill.model_validate_json(veto_row.result).quantity != 0
-                        ):
+                    try:
+                        self.release_local_veto(proposal.trade_id, orders[0])
+                    except SafeError:
+                        with self.store.transaction() as conn:
                             self.store.put("reconciled", False, conn)
-                            self.store.transition(
-                                State.ERROR_SAFE, "local veto journal is incomplete", conn
-                            )
-                        else:
-                            conn.execute(
-                                text("DELETE FROM entries WHERE id=:i AND closed=0"),
-                                {"i": proposal.trade_id},
-                            )
-                            journal = self.store.get("trade:" + proposal.trade_id, {}, conn)
-                            journal["entry_vetoed_before_submission"] = True
-                            self.store.put("trade:" + proposal.trade_id, journal, conn)
+                            self.store.transition(State.ERROR_SAFE, "local veto journal is incomplete", conn)
+                        raise
                     raise
                 if isinstance(failure, TimeoutError):
                     self.store.put("reconciled", False)

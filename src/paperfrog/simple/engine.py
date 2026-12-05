@@ -226,15 +226,18 @@ class Engine:
                 if symbol in self.positions():
                     continue
                 journal = self.store.get("trade:" + intent["id"], {})
-                if "sizing_equity" in intent and self.s.simple_sizing_mode == "staged":
-                    # submit_once persisted the terminal result before a possible process exit.
-                    key = client_id(intent["id"], symbol)
-                    with self.store.engine.connect() as conn:
-                        raw = conn.execute(text("SELECT result FROM orders WHERE id=:i"), {"i": key}).scalar()
-                    if raw:
-                        result = Fill.model_validate_json(raw)
-                        if (result.quantity == 0 and result.symbol == symbol and result.client_id == key
-                                and not result.exchange_id.startswith("local-veto-")):
+                # A crash can separate a terminal zero-fill record from reservation cleanup.
+                key = client_id(intent["id"], symbol)
+                with self.store.engine.connect() as conn:
+                    row = conn.execute(text("SELECT intent,result FROM orders WHERE id=:i"),
+                                       {"i": key}).first()
+                if row and row.result:
+                    result = Fill.model_validate_json(row.result)
+                    if result.quantity == 0 and result.symbol == symbol and result.client_id == key:
+                        if result.exchange_id == "local-veto-" + key:
+                            self.coordinator.release_local_veto(intent["id"], Order.model_validate_json(row.intent))
+                            continue
+                        if "sizing_equity" in intent and self.s.simple_sizing_mode == "staged":
                             self.coordinator.finish_unfilled_entry(intent["id"], result)
                             continue
                 if journal.get("execution_complete") is not True:
@@ -489,7 +492,11 @@ class Engine:
                 or self.store.get("simple_pending")
                 or self.store.get("simple_closing")
             ):
-                raise SafeError("simple execution journal incomplete; entries remain blocked")
+                reason = "simple execution journal incomplete; entries remain blocked"
+                with self.store.transaction() as conn:
+                    self.store.put("reconciled", False, conn)
+                    self.store.transition(State.ERROR_SAFE, reason, conn)
+                raise SafeError(reason)
 
     async def recover_closings(self) -> None:
         """Settle persisted close intents using the original order's terminal result."""
