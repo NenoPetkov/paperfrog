@@ -278,3 +278,104 @@ async def test_protection_timeout_cannot_recover_unverified_execution(
         assert sum(method == "POST" for method, _ in sim.calls) == posts
     finally:
         await adapter.close()
+
+
+@pytest.mark.parametrize("condition", ["healthy", "old_scan", "manual_lock", "risk_lock", "crisis", "missing_quote"])
+async def test_empty_live_scan_recovers_monitor_with_real_market_data_only(
+    settings, store, filters, monkeypatch, condition
+):
+    from unittest.mock import AsyncMock
+
+    from test_fixed_roe import options
+
+    from paperfrog.domain.types import ExchangeReadUnavailable, Quote
+    from paperfrog.simple import rotation
+    from paperfrog.simple.strategy import BAR_MS
+
+    engine, sim, adapter, _, _ = await setup_engine(settings, store, filters, **options())
+    service = SimpleService(engine.s)
+    await service.exchange.close()
+    service.store.engine.dispose()
+    service.store, service.engine, service.exchange = store, engine, adapter
+    now = engine.broker.now_ms()
+    rotation.activate_streak(store, now)
+    service.scan_complete = True
+    service.crisis = condition == "crisis"
+    service.context_rows = {"BTCUSDT": {"timestamp_ms": now}}
+    store.put("simple_selected", [])
+    store.put("simple_candidate_ranking", {
+        "config_hash": engine.s.config_hash, "selected": [], "usable_size": 100,
+        "asof_ms": now - BAR_MS if condition == "old_scan" else now,
+        "streak_revision": 0, "entry_timeframe": "15m",
+    })
+    store.transition(State.DEGRADED, "exchange transport unavailable")
+    if condition == "manual_lock":
+        store.put("manual_lock", True)
+    elif condition == "risk_lock":
+        store.put("risk_lock", {"state": State.HARD_RISK_LOCK, "reason": "high_water", "until": None})
+
+    async def quote(symbol):
+        assert symbol == "BTCUSDT"
+        service.stop.set()
+        if condition == "missing_quote":
+            raise ExchangeReadUnavailable("exchange read temporarily unavailable")
+        return Quote(symbol, Decimal(99), Decimal(101), Decimal(100), Decimal(100),
+                     Decimal(100), engine.broker.now_ms())
+
+    monkeypatch.setattr(service, "fetch_quote", quote)
+    monkeypatch.setattr("paperfrog.simple.service.asyncio.sleep", AsyncMock())
+    try:
+        await service.monitor()
+        assert (store.get("state") == State.RUNNING) == (condition == "healthy")
+        assert not sim.orders
+        assert bool(store.get("manual_lock")) == (condition == "manual_lock")
+        assert bool(store.get("risk_lock")) == (condition == "risk_lock")
+    finally:
+        await adapter.close()
+
+
+@pytest.mark.parametrize("failure", ["read", "timeout"])
+async def test_failed_pre_dispatch_read_releases_only_the_unsent_entry(
+    settings, store, filters, monkeypatch, failure
+):
+    from paperfrog.domain.types import EntryVeto, ExchangeReadUnavailable
+
+    engine, sim, adapter, obs, now = await setup_engine(settings, store, filters)
+
+    async def unavailable(_order):
+        if failure == "timeout":
+            raise TimeoutError
+        raise ExchangeReadUnavailable("exchange read temporarily unavailable")
+
+    monkeypatch.setattr(engine.broker, "check_entry", unavailable)
+    before = len(sim.calls)
+    try:
+        with pytest.raises(EntryVeto):
+            await engine.enter("SOLUSDT", obs, now)
+        assert not any(m == "POST" and p.endswith("/order") for m, p in sim.calls[before:])
+        assert not store.unresolved_orders() and not store.rows("entries") and not store.get("simple_pending")
+        assert store.get("state") == State.RUNNING and store.get("reconciled")
+    finally:
+        await adapter.close()
+
+
+async def test_transient_read_retry_never_replays_a_mutation(filters):
+    requests = []
+
+    def handle(request):
+        requests.append(request.method)
+        if requests == ["GET", "GET"]:
+            return httpx.Response(200, json={"totalMarginBalance": "500"})
+        raise httpx.ReadError("transport failure")
+
+    s = Settings(_env_file=None, trading_mode="testnet", binance_api_key="test-key", binance_api_secret="test-secret")
+    adapter = BinanceAdapter(s, httpx.AsyncClient(transport=httpx.MockTransport(handle)))
+    adapter.filters = filters
+    adapter.entry_authorized = True
+    try:
+        assert (await adapter.account())["totalMarginBalance"] == "500"
+        with pytest.raises(UnknownOrder):
+            await adapter.submit(order())
+        assert requests == ["GET", "GET", "POST"]
+    finally:
+        await adapter.close()

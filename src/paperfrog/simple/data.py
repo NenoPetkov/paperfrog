@@ -12,7 +12,7 @@ import pandas as pd
 
 from paperfrog.data.lake import Lake
 from paperfrog.data.universe import STABLE
-from paperfrog.domain.types import Quote, SafeError
+from paperfrog.domain.types import ExchangeReadUnavailable, Quote, SafeError
 from paperfrog.exchange.binance import BinanceAdapter
 from paperfrog.settings import Settings
 
@@ -28,7 +28,7 @@ async def quote_snapshot(adapter: BinanceAdapter, symbol: str) -> Quote:
     now_ms = int(time.time() * 1000) + adapter.offset_ms
     maximum_age_ms = adapter.s.market_stale_seconds * 1000
     if not 0 <= now_ms - int(premium["time"]) <= maximum_age_ms:
-        raise SafeError("stale futures mark data")
+        raise ExchangeReadUnavailable("stale futures mark data")
     quote = Quote(
         symbol,
         Decimal(book["bidPrice"]),
@@ -39,7 +39,7 @@ async def quote_snapshot(adapter: BinanceAdapter, symbol: str) -> Quote:
         int(book["time"]),
     )
     if not 0 <= now_ms - quote.timestamp_ms <= maximum_age_ms:
-        raise SafeError("simple quote stale or future dated")
+        raise ExchangeReadUnavailable("simple quote stale or future dated")
     return quote
 
 

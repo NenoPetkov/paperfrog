@@ -53,6 +53,7 @@ class ExchangeSimulation:
         self.reject_stop = False
         self.unknown_stop = False
         self.stop_lookup_misses = 0
+        self.hide_open_stops = False
         self.income = []
         self.bid = "99.95"
         self.ask = "100.05"
@@ -145,7 +146,7 @@ class ExchangeSimulation:
         elif path.endswith("/openOrders"):
             result = []
         elif path.endswith("/openAlgoOrders"):
-            result = [s for s in self.stops.values() if s["algoStatus"] == "NEW"]
+            result = [] if self.hide_open_stops else [s for s in self.stops.values() if s["algoStatus"] == "NEW"]
         elif path.endswith("/income"):
             result = self.income
         elif path.endswith("/order") and method == "POST":
@@ -1089,9 +1090,27 @@ async def test_new_stop_lookup_delay_keeps_entry_and_never_resubmits(settings, s
     await adapter.close()
 
 
+async def test_unindexed_stop_confirmed_only_from_matching_open_exchange_order(settings, store, filters):
+    engine, sim, adapter, row, now = await setup_engine(settings, store, filters)
+    try:
+        sim.stop_lookup_misses = 3
+        await engine.enter("SOLUSDT", row, now)
+        assert sim.quantity > 0 and store.get("live_stops")["SOLUSDT"]["state"] == "CONFIRMED"
+        assert sim.calls.count(("POST", "/fapi/v1/algoOrder")) == 1
+        assert sim.calls.count(("POST", "/fapi/v1/order")) == 1
+        stop = store.get("live_stops")["SOLUSDT"]
+        sim.stop_lookup_misses = 3
+        sim.stops[stop["key"]]["algoId"] = 9999
+        with pytest.raises(SafeError, match="protection cannot be confirmed"):
+            await engine.broker.protect("SOLUSDT", 1, Decimal(stop["trigger"]), stop["key"])
+    finally:
+        await adapter.close()
+
+
 async def test_missing_stop_unwinds_and_allows_verified_recovery(settings, store, filters):
     engine, sim, adapter, row, now = await setup_engine(settings, store, filters)
     sim.stop_lookup_misses = 3
+    sim.hide_open_stops = True
     with pytest.raises(SafeError, match="protection cannot be confirmed"):
         await engine.enter("SOLUSDT", row, now)
     assert sim.quantity == 0 and not engine.positions()
@@ -1110,6 +1129,7 @@ async def test_confirmed_unwind_does_not_clear_loss_cooldown(settings, store, fi
     engine, sim, adapter, row, now = await setup_engine(settings, store, filters)
     store.put("consecutive_losses", 2)
     sim.stop_lookup_misses = 3
+    sim.hide_open_stops = True
     with pytest.raises(SafeError):
         await engine.enter("SOLUSDT", row, now)
     assert sim.quantity == 0

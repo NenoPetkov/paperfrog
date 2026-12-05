@@ -2,8 +2,7 @@
 Description=Paperfrog trading bot
 Wants=network-online.target
 After=network-online.target
-StartLimitIntervalSec=300
-StartLimitBurst=3
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -14,7 +13,7 @@ Environment=TZ=UTC
 UMask=0077
 ExecStart=/var/www/paperfrog/.venv/bin/python /var/www/paperfrog/scripts/server_ops.py run
 Restart=on-failure
-RestartSec=15
+RestartSec=30
 KillSignal=SIGTERM
 TimeoutStopSec=60
 NoNewPrivileges=true

@@ -5,7 +5,15 @@ import time
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from paperfrog.domain.types import EntryVeto, Fill, Order, OrderNotFound, Quote, SafeError
+from paperfrog.domain.types import (
+    EntryVeto,
+    ExchangeReadUnavailable,
+    Fill,
+    Order,
+    OrderNotFound,
+    Quote,
+    SafeError,
+)
 from paperfrog.exchange.binance import BinanceAdapter
 from paperfrog.reporting.readiness import credential_binding
 from paperfrog.risk import activity
@@ -100,117 +108,129 @@ class LiveBroker:
             raise SafeError("unknown exchange positions; reconciliation required")
         self.store.put("exchange_account_binding", binding)
 
-    async def submit(self, order: Order) -> Fill:
-        if not order.reduce_only:
-            if order.symbol == "BTCUSDT":
-                raise SafeError("BTC is reference-only; new BTC positions are forbidden")
-            if order.symbol in self.store.get("live_stops", {}) or order.symbol in self.store.get("live_takes", {}):
-                raise EntryVeto("previous hosted protection must be cleared before a new entry")
-            self.require_authorization()
-            await self.refresh()
-            permission = self.store.get("simple_strategy_order:" + order.client_id, {})
-            probe = permission.get("activity_probe", False)
-            if probe != learning.is_probe(self.store):
-                raise EntryVeto("automatic entry policy changed before dispatch")
-            if probe:
-                require_strategy_order(self.store, order, self.now_ms())
-                if not permission.get("trade_id"):
-                    raise EntryVeto("active auto probe reservation missing")
-            # These checks run before submission. A smaller budget vetoes this entry
-            # without turning it into an order that needs exchange reconciliation.
-            if order.quantity * order.limit_price / 2 > self.available:
-                raise EntryVeto("available margin insufficient")
-            if self.s.simple_sizing_mode in {"margin", "equity_range", "staged"}:
-                notional = order.quantity * order.limit_price
-                equity = self.equity()
-                if notional > equity * Decimal(str(self.s.simple_position_margin_cap * 2)):
-                    raise EntryVeto("position margin cap exceeded")
-                occupied = sum(
-                    (
-                        abs(Decimal(row["positionAmt"])) * Decimal(row["markPrice"])
-                        for row in await self.exchange.position_details()
-                    ),
-                    Decimal(0),
-                )
-                if occupied + notional > equity * Decimal(str(self.s.simple_total_margin_cap * 2)):
-                    raise EntryVeto("total margin cap exceeded")
-                if notional * (Decimal("0.5") + Decimal(str(self.s.fee_rate))) > self.available:
-                    raise EntryVeto("available margin insufficient after estimated entry fee")
-                if self.s.simple_sizing_mode == "equity_range":
-                    quote = self.quotes.get(order.symbol)
-                    if (
-                        quote is None
-                        or not 0
-                        <= self.now_ms() - quote.timestamp_ms
-                        <= self.s.market_stale_seconds * 1000
-                    ):
-                        raise EntryVeto("fresh quote required for equity margin allocation")
-                    filters = self.exchange.filters[order.symbol]
-                    allocation_price = max(
-                        order.limit_price, filters.round_price(quote.ask * Decimal("1.001"))
-                    )
-                    try:
-                        require_equity_margin_allocation(
-                            self.s,
-                            float(equity),
-                            float(order.quantity * allocation_price),
-                            float(self.available),
-                            float(filters.step * allocation_price),
-                            activity.SIZE_SCALE if probe else 1.0,
-                        )
-                    except SafeError as exc:
-                        raise EntryVeto(str(exc)) from None
-            if self.s.simple_ai_enabled:
-                now_ms = self.now_ms()
-                review_ms = self.s.simple_ai_review_bar_ms
-                plan = active_plan(self.s, self.store, now_ms // review_ms * review_ms, now_ms)
-                permission = self.store.get("simple_ai_order:" + order.client_id, {})
-                if (
-                    plan is None
-                    or plan.action != "trade"
-                    or permission.get("digest") != plan.digest
-                    or permission.get("asof_ms") != plan.asof_ms
-                    or permission.get("order") != order.model_dump(mode="json")
-                ):
-                    raise SafeError("adaptive AI order permission missing or expired")
-            require_btc_order(self.s, self.store, order, self.now_ms())
-            if rotation.timeframe(self.store, self.s) in {"1m", "5m", "8m"}:
-                quote = await self.refresh_quote(order.symbol)
-                require_minute_order(self.s, self.store, order, self.now_ms(), quote)
-                if float((quote.ask - quote.bid) / quote.mid) > self.s.max_spread:
-                    raise EntryVeto("simple spread veto at short-interval dispatch")
-            require_market_order(self.s, self.store, order, self.now_ms())
-            require_momentum_order(self.s, self.store, order, self.now_ms(), self.quotes.get(order.symbol))
-            strategy_permission = self.store.get("simple_strategy_order:" + order.client_id, {})
-            if strategy_permission.get("active") == "opposite":
-                quote = await self.refresh_quote(order.symbol)
-                if float((quote.ask - quote.bid) / quote.mid) > self.s.max_spread:
-                    raise EntryVeto("simple spread veto at opposite dispatch")
-            if probe != learning.is_probe(self.store):
-                raise EntryVeto("automatic entry policy changed before dispatch")
-            learned_veto = learning.veto(
-                self.store, self.s, self.now_ms(), permission.get("trade_id") if probe else None
+    async def check_entry(self, order: Order) -> None:
+        if order.symbol == "BTCUSDT":
+            raise SafeError("BTC is reference-only; new BTC positions are forbidden")
+        if order.symbol in self.store.get("live_stops", {}) or order.symbol in self.store.get("live_takes", {}):
+            raise EntryVeto("previous hosted protection must be cleared before a new entry")
+        self.require_authorization()
+        await self.refresh()
+        permission = self.store.get("simple_strategy_order:" + order.client_id, {})
+        probe = permission.get("activity_probe", False)
+        if probe != learning.is_probe(self.store):
+            raise EntryVeto("automatic entry policy changed before dispatch")
+        if probe:
+            require_strategy_order(self.store, order, self.now_ms())
+            if not permission.get("trade_id"):
+                raise EntryVeto("active auto probe reservation missing")
+        # These checks run before submission. A smaller budget vetoes this entry
+        # without turning it into an order that needs exchange reconciliation.
+        if order.quantity * order.limit_price / 2 > self.available:
+            raise EntryVeto("available margin insufficient")
+        if self.s.simple_sizing_mode in {"margin", "equity_range", "staged"}:
+            notional = order.quantity * order.limit_price
+            equity = self.equity()
+            if notional > equity * Decimal(str(self.s.simple_position_margin_cap * 2)):
+                raise EntryVeto("position margin cap exceeded")
+            occupied = sum(
+                (
+                    abs(Decimal(row["positionAmt"])) * Decimal(row["markPrice"])
+                    for row in await self.exchange.position_details()
+                ),
+                Decimal(0),
             )
-            if learned_veto:
-                raise EntryVeto(learned_veto)
-            if self.s.simple_sizing_mode == "staged":
-                quote = await self.refresh_quote(order.symbol)
-                if (not 0 <= self.now_ms() - quote.timestamp_ms <= self.s.market_stale_seconds * 1000
-                        or float((quote.ask - quote.bid) / quote.mid) > self.s.max_spread):
-                    raise EntryVeto("fresh tradable quote required for staged entry")
+            if occupied + notional > equity * Decimal(str(self.s.simple_total_margin_cap * 2)):
+                raise EntryVeto("total margin cap exceeded")
+            if notional * (Decimal("0.5") + Decimal(str(self.s.fee_rate))) > self.available:
+                raise EntryVeto("available margin insufficient after estimated entry fee")
+            if self.s.simple_sizing_mode == "equity_range":
+                quote = self.quotes.get(order.symbol)
+                if (
+                    quote is None
+                    or not 0
+                    <= self.now_ms() - quote.timestamp_ms
+                    <= self.s.market_stale_seconds * 1000
+                ):
+                    raise EntryVeto("fresh quote required for equity margin allocation")
+                filters = self.exchange.filters[order.symbol]
+                allocation_price = max(
+                    order.limit_price, filters.round_price(quote.ask * Decimal("1.001"))
+                )
                 try:
-                    wanted = staged_quantity(self.equity(), rotation.selection(self.store).get("margin_stage"),
-                                             self.s.exchange_leverage, quote, order.limit_price,
-                                             self.exchange.filters[order.symbol])
+                    require_equity_margin_allocation(
+                        self.s,
+                        float(equity),
+                        float(order.quantity * allocation_price),
+                        float(self.available),
+                        float(filters.step * allocation_price),
+                        activity.SIZE_SCALE if probe else 1.0,
+                    )
                 except SafeError as exc:
                     raise EntryVeto(str(exc)) from None
-                visible = quote.ask_size if order.side > 0 else quote.bid_size
-                upper = max(quote.ask, quote.mark, order.limit_price) * order.quantity
-                if (order.quantity != wanted or order.quantity > visible * Decimal(str(self.s.max_participation))
-                        or upper * (Decimal("0.5") + Decimal(str(self.s.fee_rate))) > self.available
-                        or occupied + upper > self.equity() * Decimal(str(self.s.simple_total_margin_cap * 2))):
-                    raise EntryVeto("fresh quote or available margin no longer supports the margin stage")
-            require_strategy_order(self.store, order, self.now_ms(), self.quotes.get(order.symbol))
+        if self.s.simple_ai_enabled:
+            now_ms = self.now_ms()
+            review_ms = self.s.simple_ai_review_bar_ms
+            plan = active_plan(self.s, self.store, now_ms // review_ms * review_ms, now_ms)
+            permission = self.store.get("simple_ai_order:" + order.client_id, {})
+            if (
+                plan is None
+                or plan.action != "trade"
+                or permission.get("digest") != plan.digest
+                or permission.get("asof_ms") != plan.asof_ms
+                or permission.get("order") != order.model_dump(mode="json")
+            ):
+                raise SafeError("adaptive AI order permission missing or expired")
+        require_btc_order(self.s, self.store, order, self.now_ms())
+        if rotation.timeframe(self.store, self.s) in {"1m", "5m", "8m"}:
+            quote = await self.refresh_quote(order.symbol)
+            require_minute_order(self.s, self.store, order, self.now_ms(), quote)
+            if float((quote.ask - quote.bid) / quote.mid) > self.s.max_spread:
+                raise EntryVeto("simple spread veto at short-interval dispatch")
+        require_market_order(self.s, self.store, order, self.now_ms())
+        require_momentum_order(self.s, self.store, order, self.now_ms(), self.quotes.get(order.symbol))
+        strategy_permission = self.store.get("simple_strategy_order:" + order.client_id, {})
+        if strategy_permission.get("active") == "opposite":
+            quote = await self.refresh_quote(order.symbol)
+            if float((quote.ask - quote.bid) / quote.mid) > self.s.max_spread:
+                raise EntryVeto("simple spread veto at opposite dispatch")
+        if probe != learning.is_probe(self.store):
+            raise EntryVeto("automatic entry policy changed before dispatch")
+        learned_veto = learning.veto(
+            self.store, self.s, self.now_ms(), permission.get("trade_id") if probe else None
+        )
+        if learned_veto:
+            raise EntryVeto(learned_veto)
+        if self.s.simple_sizing_mode == "staged":
+            quote = await self.refresh_quote(order.symbol)
+            if (not 0 <= self.now_ms() - quote.timestamp_ms <= self.s.market_stale_seconds * 1000
+                    or float((quote.ask - quote.bid) / quote.mid) > self.s.max_spread):
+                raise EntryVeto("fresh tradable quote required for staged entry")
+            try:
+                wanted = staged_quantity(self.equity(), rotation.selection(self.store).get("margin_stage"),
+                                         self.s.exchange_leverage, quote, order.limit_price,
+                                         self.exchange.filters[order.symbol])
+            except SafeError as exc:
+                raise EntryVeto(str(exc)) from None
+            visible = quote.ask_size if order.side > 0 else quote.bid_size
+            upper = max(quote.ask, quote.mark, order.limit_price) * order.quantity
+            if (order.quantity != wanted or order.quantity > visible * Decimal(str(self.s.max_participation))
+                    or upper * (Decimal("0.5") + Decimal(str(self.s.fee_rate))) > self.available
+                    or occupied + upper > self.equity() * Decimal(str(self.s.simple_total_margin_cap * 2))):
+                raise EntryVeto("fresh quote or available margin no longer supports the margin stage")
+        require_strategy_order(self.store, order, self.now_ms(), self.quotes.get(order.symbol))
+
+    async def submit(self, order: Order) -> Fill:
+        if not order.reduce_only:
+            try:
+                # Reserve time inside the coordinator's eight-second deadline for
+                # execution and protection. A slow preflight has not submitted a trade.
+                async with asyncio.timeout(4):
+                    await self.check_entry(order)
+            except TimeoutError:
+                raise EntryVeto("entry validation timed out before submission") from None
+            except ExchangeReadUnavailable as exc:
+                # Validation only performs reads. An entry has not reached Binance here.
+                raise EntryVeto(str(exc)) from None
             self.exchange.entry_authorized = True
         return await self.exchange.submit(order)
 
@@ -257,6 +277,15 @@ class LiveBroker:
                 )
             except OrderNotFound:
                 if attempt == 2:
+                    # Binance can list a newly hosted order before the individual lookup finds it.
+                    # Accept only the same active order; the caller checks all bracket fields.
+                    matches = [row for row in await self.exchange.open_stops()
+                               if row.get("clientAlgoId") == key and row.get("algoStatus") == "NEW"
+                               and (not stop.get("algo_id") or str(row.get("algoId")) == stop["algo_id"])]
+                    if len(matches) == 1:
+                        self.store.audit("simple_protection_lookup_fallback",
+                                         {"mapping": mapping, "symbol": matches[0].get("symbol")})
+                        return matches[0]
                     raise SafeError(
                         "hosted stop lookup failed; protection cannot be confirmed"
                     ) from None

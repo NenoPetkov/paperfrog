@@ -14,7 +14,15 @@ from urllib.parse import urlencode
 import httpx
 import websockets
 
-from paperfrog.domain.types import Fill, Filters, Order, OrderNotFound, SafeError, UnknownOrder
+from paperfrog.domain.types import (
+    ExchangeReadUnavailable,
+    Fill,
+    Filters,
+    Order,
+    OrderNotFound,
+    SafeError,
+    UnknownOrder,
+)
 from paperfrog.settings import Settings
 
 
@@ -79,9 +87,17 @@ class BinanceAdapter:
             except httpx.HTTPError:
                 if method != "GET":
                     raise UnknownOrder("exchange mutation result unknown; reconcile") from None
-                raise SafeError("exchange transport unavailable") from None
-            if response.status_code in (408, 500, 502, 503, 504) and method != "GET":
-                raise UnknownOrder("exchange mutation result unknown; reconcile")
+                if attempt == 0:
+                    await asyncio.sleep(0.25)
+                    continue
+                raise ExchangeReadUnavailable("exchange transport unavailable") from None
+            if response.status_code in (408, 500, 502, 503, 504):
+                if method != "GET":
+                    raise UnknownOrder("exchange mutation result unknown; reconcile")
+                if attempt == 0:
+                    await asyncio.sleep(0.25)
+                    continue
+                raise ExchangeReadUnavailable("exchange read temporarily unavailable")
             if response.status_code in (418, 429) and method == "GET" and attempt < 3:
                 try:
                     wait = max(1.0, float(response.headers.get("Retry-After", 2**attempt)))
@@ -108,9 +124,8 @@ class BinanceAdapter:
                             "executedQty": "0", "avgPrice": "0", "status": "REJECTED"}
                 if code == -2013:
                     raise OrderNotFound("order not found; absence does not authorize resubmission")
-                raise SafeError(
-                    f"Binance request rejected: HTTP {response.status_code}, code {code}"
-                )
+                error_type = ExchangeReadUnavailable if method == "GET" else SafeError
+                raise error_type(f"Binance request rejected: HTTP {response.status_code}, code {code}")
             try:
                 return response.json()
             except ValueError:

@@ -192,12 +192,14 @@ class Engine:
         self.store.put("simple_notices", notices, conn)
         self.store.audit("simple_explanation", {"message": message}, conn)
 
-    def health(self, now_ms: int) -> Health:
+    def health(self, now_ms: int, *, idle_market: bool = False) -> Health:
         if isinstance(self.broker, LiveBroker):
             # Network calls can refresh the account after the caller sampled its clock.
             # Compare both snapshots with the current exchange clock, never an old loop time.
             now_ms = self.broker.now_ms()
         symbols = set(self.positions()) | set(self.store.get("simple_selected", []))
+        if idle_market and not symbols:
+            symbols = {BTC}
         ages = [
             (now_ms - self.broker.quotes[symbol].timestamp_ms) / 1000
             if symbol in self.broker.quotes
@@ -422,6 +424,7 @@ class Engine:
         now_ms: int,
         *,
         override_locks: bool = False,
+        idle_market: bool = False,
         override_resume_market_checks: bool = False,
         before_reset: Callable[[], None] | None = None,
     ) -> None:
@@ -466,7 +469,7 @@ class Engine:
         if before_reset is not None:
             before_reset()
         self.risk.resume(
-            self.health(now_ms),
+            self.health(now_ms, idle_market=idle_market),
             datetime.fromtimestamp(now_ms / 1000, UTC),
             armed,
             override_locks=override_locks,
@@ -781,6 +784,12 @@ class Engine:
         now = datetime.fromtimestamp(now_ms / 1000, UTC)
         if self.store.get("simple_closing"):
             await self.recover_closings()
+        if (isinstance(self.broker, LiveBroker) and self.store.get("state") == State.ERROR_SAFE
+                and self.store.get("simple_execution_recovery_retry_ms", 0) > now_ms
+                and self.store.unresolved_orders()):
+            # Recovery owns the backoff for uncertain submissions. Hosted-stop and
+            # emergency handling still run in the service before this method.
+            return
         if not await self.coordinator.reconcile():
             raise SafeError("simple reconciliation mismatch")
         await self.require_journal()

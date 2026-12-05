@@ -793,6 +793,21 @@ class SimpleService:
     async def fetch_quote(self, symbol: str) -> Quote:
         return await quote_snapshot(self.exchange, symbol)
 
+    def idle_scan_ready(self, now: int) -> bool:
+        if self.selected or self.crisis or not self.scan_complete or not full_universe(self.s):
+            return False
+        ranking = self.store.get("simple_candidate_ranking", {})
+        return bool(
+            ranking.get("selected") == []
+            and ranking.get("usable_size", 0) > 0
+            and "fresh executable quote or filters unavailable" not in ranking.get("rejected", {}).values()
+            and ranking.get("config_hash") == self.s.config_hash
+            and ranking.get("entry_timeframe") == self.entry_timeframe
+            and ranking.get("streak_revision") == rotation.parameters(self.store)["revision"]
+            and 0 <= now - ranking.get("asof_ms", 0) < self.entry_bar_ms
+            and 0 <= now - self.context_rows.get(BTC, {}).get("timestamp_ms", 0) < BAR_MS
+        )
+
     async def monitor(self) -> None:
         while not self.stop.is_set():
             try:
@@ -806,13 +821,17 @@ class SimpleService:
                         async with self.mutex:
                             await engine.recover_execution()
                 symbols = list(dict.fromkeys([*engine.positions(), *self.selected]))
+                if not symbols and full_universe(self.s) and isinstance(engine.broker, LiveBroker):
+                    symbols = [BTC]  # A real market quote for a flat monitor with no candidate.
                 semaphore = asyncio.Semaphore(3)
 
                 async def one(symbol: str, semaphore: asyncio.Semaphore = semaphore) -> Quote:
                     async with semaphore:
                         return await self.fetch_quote(symbol)
 
-                fetched = await asyncio.gather(*(one(symbol) for symbol in symbols))
+                quotes = await asyncio.gather(*(one(symbol) for symbol in symbols), return_exceptions=True)
+                fetched = [q for q in quotes if isinstance(q, Quote)]
+                quote_failure = next((q for q in quotes if isinstance(q, BaseException)), None)
                 # Funding after downtime is resolved from actual settlements before fresh trading.
                 pending_funding = []
                 for symbol, trade in engine.positions().items():
@@ -860,7 +879,7 @@ class SimpleService:
                         if not await engine.broker.positions():
                             self.store.put("local_flatten_request", None)
                             self.store.audit("simple_flatten_verified", {"operation": operation})
-                    if engine.positions() or self.selected:
+                    if engine.positions() or self.selected or (symbols == [BTC] and self.scan_complete):
                         observed_scan = (
                             self.scan_complete or bool(self.rows) or bool(self.held_rows)
                         )
@@ -892,6 +911,10 @@ class SimpleService:
                             self.crisis if observed_scan else False,
                             awaiting_initial_scan=awaiting_initial_scan,
                         )
+                    if quote_failure is not None:
+                        # Account for any confirmed exits above, but a failed market read
+                        # cannot authorize a new entry or a transition back to RUNNING.
+                        raise quote_failure
                     self.store.put("market_healthy_at", time.time() if fetched else 0)
                     now = self.now_ms()
                     fresh = (
@@ -911,14 +934,15 @@ class SimpleService:
                             for symbol in self.selected
                         )
                     )
+                    idle = isinstance(engine.broker, LiveBroker) and self.idle_scan_ready(now)
                     if (
                         (self.auto_start or self.store.get("state") == State.DEGRADED)
                         and self.store.get("state") not in {State.ERROR_SAFE, State.RUNNING}
-                        and fresh
+                        and (fresh or idle)
                         and not self.store.get("manual_lock")
                         and not self.store.get("risk_lock")
                     ):
-                        await engine.resume(now)
+                        await engine.resume(now, idle_market=idle)
                         self.auto_start = False
                     lock = self.store.get("risk_lock")
                     if (

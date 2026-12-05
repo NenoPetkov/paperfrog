@@ -12,6 +12,10 @@ class SafeError(Exception):
     """Only fixed, secret-free messages cross service boundaries."""
 
 
+class ExchangeReadUnavailable(SafeError):
+    """A read could not supply fresh exchange data."""
+
+
 class UnknownOrder(SafeError):
     """The exchange may have accepted the request; never resubmit blindly."""
 

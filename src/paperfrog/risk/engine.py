@@ -369,6 +369,8 @@ class RiskEngine:
                 for key in cooldowns:
                     self.store.put(key, 0, conn)
             else:
+                if self.store.get("manual_lock", False, conn):
+                    raise SafeError("manual pause requires an operator resume")
                 if lock and (lock["until"] is None or now.timestamp() < lock["until"]):
                     raise SafeError("risk lock cannot be overridden automatically; use /resume")
                 if self.store.get("profit_entry_lock", False, conn):
